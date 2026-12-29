@@ -3,6 +3,7 @@ package gotestgen_test
 import (
 	"go/parser"
 	"go/token"
+	"slices"
 	"strings"
 
 	"github.com/mvrahden/go-test/internal/gotestgen"
@@ -14,7 +15,9 @@ import (
 type SharedFixtureTestSuite struct{}
 
 func (s *SharedFixtureTestSuite) SuiteConfig() gotest.SuiteConfig {
-	return gotest.SuiteConfig{Parallel: true}
+	cfg := gotest.DefaultSuiteConfig()
+	cfg.Parallel = true
+	return cfg
 }
 
 func (s *SharedFixtureTestSuite) TestGenerateSharedSetup(t *gotest.T) {
@@ -23,6 +26,7 @@ func (s *SharedFixtureTestSuite) TestGenerateSharedSetup(t *gotest.T) {
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "PostgresFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/project/tests/fixtures",
 					TransferFields: []string{"ConnStr"},
 				},
@@ -47,11 +51,13 @@ func (s *SharedFixtureTestSuite) TestGenerateSharedSetup(t *gotest.T) {
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "PostgresFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/project/tests/fixtures",
 					TransferFields: []string{"ConnStr"},
 				},
 				{
 					Identifier:     "RedisFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/project/tests/redis",
 					TransferFields: []string{"Addr"},
 				},
@@ -83,6 +89,7 @@ func (s *SharedFixtureTestSuite) TestGenerateSharedSetup(t *gotest.T) {
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "SetupFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/fixtures",
 					TransferFields: nil,
 				},
@@ -105,6 +112,7 @@ func (s *SharedFixtureTestSuite) TestGenerateSharedSetup(t *gotest.T) {
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "PostgresFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/fixtures",
 					TransferFields: []string{"ConnStr", "Port"},
 					LocalFields:    []string{"Pool"},
@@ -130,11 +138,13 @@ func (s *SharedFixtureTestSuite) TestGenerateSharedSetup(t *gotest.T) {
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "PostgresFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/shared",
 					TransferFields: []string{"DSN"},
 				},
 				{
 					Identifier:     "RedisFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/shared",
 					TransferFields: []string{"Addr"},
 				},
@@ -164,6 +174,7 @@ func (s *SharedFixtureTestSuite) TestGeneratedCodeStructure(t *gotest.T) {
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "PGFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/fixtures",
 					TransferFields: []string{"ConnStr"},
 				},
@@ -176,11 +187,30 @@ func (s *SharedFixtureTestSuite) TestGeneratedCodeStructure(t *gotest.T) {
 		})
 	})
 
+	t.When("fixture declares no AfterAll", func(w *gotest.T) {
+		w.It("tears down without calling one", func(it *gotest.T) {
+			fixtures := []gotestgen.SharedFixtureInfo{
+				{
+					Identifier:     "PGFixture",
+					PkgPath:        "github.com/example/fixtures",
+					TransferFields: []string{"ConnStr"},
+				},
+			}
+
+			src, err := gotestgen.GenerateSharedSetup(fixtures)
+			gotest.NoError(it, err)
+
+			// AfterAll is optional; referencing it fails the setup build.
+			gotest.NotContains(it, string(src), "sf0.AfterAll")
+		})
+	})
+
 	t.When("default timeout", func(w *gotest.T) {
 		w.It("uses default fixture config", func(it *gotest.T) {
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "PGFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/fixtures",
 					TransferFields: []string{"ConnStr"},
 				},
@@ -196,8 +226,8 @@ func (s *SharedFixtureTestSuite) TestGeneratedCodeStructure(t *gotest.T) {
 
 			gotest.MatchSnapshot(it, code)
 
-			gotest.NotContains(it, code, "SharedFixtureConfig()",
-				"should not call SharedFixtureConfig when HasConfig is false")
+			gotest.NotContains(it, code, "SharedFixtureConfig",
+				"should not name SharedFixtureConfig when HasConfig is false")
 		})
 	})
 
@@ -206,6 +236,7 @@ func (s *SharedFixtureTestSuite) TestGeneratedCodeStructure(t *gotest.T) {
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "PGFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/fixtures",
 					HasConfig:      true,
 					TransferFields: []string{"ConnStr"},
@@ -220,174 +251,86 @@ func (s *SharedFixtureTestSuite) TestGeneratedCodeStructure(t *gotest.T) {
 			_, err = parser.ParseFile(fset, "setup.go", code, parser.AllErrors)
 			gotest.NoError(it, err, "generated code should be valid Go: %s", code)
 
-			// A bare marker call at the top of main would panic before the
-			// handshake, killing the process attributed to nothing.
-			gotest.Contains(it, code, `gotestruntime.DeriveFixtureConfig("PGFixture", sf0.SharedFixtureConfig)`,
-				"the config marker must run inside the containment frame")
-			gotest.NotContains(it, code, "ƒcfg_sf0 := sf0.SharedFixtureConfig()",
-				"the marker must not be called outside the containment frame")
+			// A bare marker call in main would panic before the handshake,
+			// killing the process attributed to nothing: the runtime calls it.
+			gotest.Contains(it, code, "Config:    sf0.SharedFixtureConfig,",
+				"the config marker is handed over as a method value")
+			gotest.NotContains(it, code, "SharedFixtureConfig()",
+				"the marker must never be called by the generated program")
 
 			gotest.MatchSnapshot(it, code)
 		})
 	})
 
-	t.When("teardown budget", func(w *gotest.T) {
-		w.It("floors an undeclared timeout instead of reporting a bare 30s", func(it *gotest.T) {
-			fixtures := []gotestgen.SharedFixtureInfo{
-				{
-					Identifier:     "PGFixture",
-					PkgPath:        "github.com/example/fixtures",
-					HasConfig:      true,
-					TransferFields: []string{"ConnStr"},
-				},
-			}
-
-			src, err := gotestgen.GenerateSharedSetup(fixtures)
+	t.When("single fixture with one transfer field", func(w *gotest.T) {
+		w.It("hands the runtime the fixture's name, key, hooks and state", func(it *gotest.T) {
+			src, err := gotestgen.GenerateSharedSetup([]gotestgen.SharedFixtureInfo{{
+				Identifier:     "PostgresFixture",
+				HasAfterAll:    true,
+				PkgPath:        "github.com/example/project/tests/fixtures",
+				TransferFields: []string{"ConnStr"},
+			}})
 			gotest.NoError(it, err)
-
 			code := string(src)
-
-			// A declared Timeout of 0 means "no deadline", not "takes no time",
-			// so each member's contribution goes through the shared floor. And
-			// because the generated teardown loop is strictly sequential, the
-			// budget is the SUM of the members' floored budgets — a max would
-			// force-kill a fixture set whose teardowns each obeyed their own
-			// declared Timeout.
-			gotest.Contains(it, code, "ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)",
-				"each member's budget must go through the shared floor and into the sum")
-			gotest.NotContains(it, code, "func ƒsupervisorBudget(",
-				"no local copy of the floor may remain")
-			gotest.NotContains(it, code, "ƒb > ƒmaxTimeout",
-				"a max would under-budget a sequential teardown chain")
-		})
-
-		w.It("reports the budget on the failure handshake too", func(it *gotest.T) {
-			fixtures := []gotestgen.SharedFixtureInfo{
-				{
-					Identifier:     "PGFixture",
-					PkgPath:        "github.com/example/fixtures",
-					TransferFields: []string{"ConnStr"},
-				},
-			}
-
-			src, err := gotestgen.GenerateSharedSetup(fixtures)
-			gotest.NoError(it, err)
-
-			// A failed setup still has succeeded siblings to release, and the
-			// runner sizes its wait from this field; an error line without it
-			// left the runner guessing with a flat 30s.
-			gotest.Contains(it, string(src),
-				`"{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n"`,
-				"the failure handshake must carry the teardown budget")
+			gotest.Contains(it, code, "gotestruntime.RunSharedFixtures(gotestruntime.SharedProgram{Fixtures: []gotestruntime.SharedFixture{")
+			gotest.Contains(it, code, `Name:      "PostgresFixture",`)
+			gotest.Contains(it, code, `Key:       "github.com/example/project/tests/fixtures.PostgresFixture",`)
+			gotest.Contains(it, code, "BeforeAll: sf0.BeforeAll,")
+			gotest.Contains(it, code, "AfterAll:  sf0.AfterAll,")
+			gotest.Regexp(it, "State: func\\(\\) any \\{\\s+return struct \\{\\s+ConnStr any `json:\"ConnStr\"`\\s+\\}\\{sf0\\.ConnStr\\}", code)
 		})
 	})
 
-	t.When("shutdown protocol", func(w *gotest.T) {
-		w.It("reports first and waits for the runner's signal even on failure", func(it *gotest.T) {
-			fixtures := []gotestgen.SharedFixtureInfo{
-				{
-					Identifier:     "PGFixture",
-					PkgPath:        "github.com/example/fixtures",
-					TransferFields: []string{"ConnStr"},
-				},
-			}
-
-			src, err := gotestgen.GenerateSharedSetup(fixtures)
+	t.When("no transfer fields", func(w *gotest.T) {
+		w.It("hands over no state", func(it *gotest.T) {
+			src, err := gotestgen.GenerateSharedSetup([]gotestgen.SharedFixtureInfo{{
+				Identifier: "SetupFixture", HasAfterAll: true, PkgPath: "github.com/example/fixtures",
+			}})
 			gotest.NoError(it, err)
-
-			code := string(src)
-
-			// The runner owns shutdown timing — only it knows when every suite
-			// has stopped using the fixtures. A subprocess that tore down on its
-			// own after a setup failure raced the suites of its healthy siblings.
-			gotest.Contains(it, code, "ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)",
-				"the process must be shutdown-capable from birth")
-			gotest.Contains(it, code, "<-ƒctx.Done()",
-				"teardown must wait for the runner's signal")
-			gotest.Equal(it, 1, strings.Count(code, "RunFixtureTeardown"),
-				"one teardown epilogue — a separate failure-path copy tears down behind the runner's back")
-			gotest.NotContains(it, code, "signal.Notify(sig",
-				"the late signal registration left a window where SIGTERM killed the process mid-setup")
+			gotest.NotContains(it, string(src), "State:")
 		})
 	})
 
-	t.When("teardown policy", func(w *gotest.T) {
-		w.It("delegates teardown to the same policy the in-process DAG runs", func(it *gotest.T) {
-			fixtures := []gotestgen.SharedFixtureInfo{
+	t.When("a fixture binds another", func(w *gotest.T) {
+		w.It("names its dependency's key and wires the field", func(it *gotest.T) {
+			src, err := gotestgen.GenerateSharedSetup([]gotestgen.SharedFixtureInfo{
+				{Identifier: "DagASharedFixture", HasAfterAll: true, PkgPath: "example.com/fx"},
 				{
-					Identifier:     "PGFixture",
-					PkgPath:        "github.com/example/fixtures",
-					HasConfig:      true,
-					TransferFields: []string{"ConnStr"},
+					Identifier:       "DagChildSharedFixture",
+					HasAfterAll:      true,
+					PkgPath:          "example.com/fx",
+					Dependencies:     []string{"example.com/fx.DagASharedFixture", "example.com/other.Unknown"},
+					DependencyFields: map[string]string{"example.com/fx.DagASharedFixture": "Parent"},
 				},
-			}
-
-			src, err := gotestgen.GenerateSharedSetup(fixtures)
+			})
 			gotest.NoError(it, err)
-
 			code := string(src)
-
-			// The inlined ƒteardown was the copy that never learned to hold an
-			// AfterAll to its declared Timeout — the DAG side gained the
-			// verdict while the subprocess kept context-bounding alone.
-			gotest.Contains(it, code, "gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{",
-				"teardown must go through the shared policy")
-			gotest.NotContains(it, code, "func ƒteardown(",
-				"no second copy of the teardown policy may remain")
-			gotest.Contains(it, code, "Budget:   ƒcfg_sf0.Timeout,",
-				"a declared Timeout must become a teardown verdict")
-			gotest.Contains(it, code, "if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {",
-				"a setup that overran its budget still initialized — its resources exist and must be released")
-		})
-
-		w.It("gives an undeclared config no teardown verdict", func(it *gotest.T) {
-			fixtures := []gotestgen.SharedFixtureInfo{
-				{
-					Identifier:     "PGFixture",
-					PkgPath:        "github.com/example/fixtures",
-					TransferFields: []string{"ConnStr"},
-				},
-			}
-
-			src, err := gotestgen.GenerateSharedSetup(fixtures)
-			gotest.NoError(it, err)
-
-			// A fixture with no config of its own declared no deadline, so it
-			// gets no overrun verdict — only the context bound the default gives.
-			gotest.Contains(it, string(src), "Budget:   0,",
-				"an undeclared Timeout must not become a teardown verdict")
+			gotest.Contains(it, code, `DependsOn: []string{"example.com/fx.DagASharedFixture"},`)
+			gotest.Regexp(it, `Wire: func\(\) \{\s+sf1\.Parent = sf0\s+\},`, code)
 		})
 	})
 
-	t.When("retry logic", func(w *gotest.T) {
-		w.It("delegates setup to the same policy the in-process DAG runs", func(it *gotest.T) {
-			fixtures := []gotestgen.SharedFixtureInfo{
-				{
-					Identifier:     "PGFixture",
-					PkgPath:        "github.com/example/fixtures",
-					TransferFields: []string{"ConnStr"},
-				},
-			}
-
-			src, err := gotestgen.GenerateSharedSetup(fixtures)
+	t.When("a fixture is deferred", func(w *gotest.T) {
+		w.It("hands it over as deferred", func(it *gotest.T) {
+			src, err := gotestgen.GenerateSharedSetup([]gotestgen.SharedFixtureInfo{{
+				Identifier: "PGFixture", HasAfterAll: true, PkgPath: "github.com/example/fixtures", Deferred: true,
+			}})
 			gotest.NoError(it, err)
+			gotest.Contains(it, string(src), "Deferred:  true,")
+		})
+	})
 
+	t.When("the program holds no logic of its own", func(w *gotest.T) {
+		w.It("declares no function and starts no goroutine, and calls the runtime once", func(it *gotest.T) {
+			src, err := gotestgen.GenerateSharedSetup([]gotestgen.SharedFixtureInfo{
+				{Identifier: "PGFixture", HasAfterAll: true, HasConfig: true, PkgPath: "github.com/example/fixtures", TransferFields: []string{"ConnStr"}},
+				{Identifier: "RedisFixture", PkgPath: "github.com/example/redis", Deferred: true},
+			})
+			gotest.NoError(it, err)
 			code := string(src)
-
-			// An inlined second copy of the loop is how the subprocess ended up
-			// without panic containment, retry-on-panic or a Timeout verdict
-			// while the DAG had all three.
-			gotest.Contains(it, code, "gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{",
-				"setup must go through the shared policy")
-			gotest.NotContains(it, code, "ƒattempts := 1 + ƒcfg_sf0.Retries",
-				"no second copy of the retry loop may remain")
-
-			// A fixture with no config of its own declared no deadline, so it
-			// gets no overrun verdict — only the context bound the default gives.
-			gotest.Contains(it, code, "Budget:     0,",
-				"an undeclared Timeout must not become a verdict")
-
-			gotest.MatchSnapshot(it, code)
+			gotest.NotContains(it, code, "func ƒ")
+			gotest.NotContains(it, code, "go func")
+			gotest.Equal(it, 1, strings.Count(code, "gotestruntime."+"RunSharedFixtures"))
 		})
 	})
 
@@ -396,6 +339,7 @@ func (s *SharedFixtureTestSuite) TestGeneratedCodeStructure(t *gotest.T) {
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "PGFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/fixtures",
 					HasConfig:      true,
 					TransferFields: []string{"ConnStr"},
@@ -425,22 +369,11 @@ func (s *SharedFixtureTestSuite) TestGeneratedCodeStructure(t *gotest.T) {
 					locals = append(locals, path[strings.LastIndex(path, "/")+1:])
 				}
 			}
+			// The runtime and the fixtures' packages, nothing else.
 			gotest.Equal(it, []string{
-				"bufio",
-				"context",
-				"encoding/json",
-				"errors",
-				"fmt",
-				"os",
-				"os/signal",
-				"strings",
-				"sync",
-				"syscall",
-				"time",
-				"github.com/mvrahden/go-test/pkg/gotest",
-				"github.com/mvrahden/go-test/pkg/gotestruntime",
 				"github.com/example/fixtures",
-			}, paths)
+				"github.com/mvrahden/go-test/pkg/gotestruntime",
+			}, slices.Sorted(slices.Values(paths)))
 
 			funcIdx := strings.Index(code, "\nfunc ")
 			gotest.NotEqual(it, -1, funcIdx, "generated program declares no functions")
@@ -457,6 +390,7 @@ func (s *SharedFixtureTestSuite) TestGeneratedCodeStructure(t *gotest.T) {
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "PGFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/fixtures",
 					TransferFields: []string{"ConnStr"},
 				},
@@ -474,6 +408,7 @@ func (s *SharedFixtureTestSuite) TestGeneratedCodeStructure(t *gotest.T) {
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "PGFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/fixtures",
 					TransferFields: []string{"ConnStr"},
 				},
@@ -493,17 +428,20 @@ func (s *SharedFixtureTestSuite) TestGeneratedCodeStructure(t *gotest.T) {
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "AlphaSharedFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/fixtures",
 					TransferFields: []string{"A"},
 				},
 				{
 					Identifier:     "BetaSharedFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/fixtures",
 					TransferFields: []string{"B"},
 				},
 				{
-					Identifier: "GammaSharedFixture",
-					PkgPath:    "github.com/example/fixtures",
+					Identifier:  "GammaSharedFixture",
+					HasAfterAll: true,
+					PkgPath:     "github.com/example/fixtures",
 					Dependencies: []string{
 						"github.com/example/fixtures.AlphaSharedFixture",
 						"github.com/example/fixtures.BetaSharedFixture",
@@ -532,11 +470,13 @@ func (s *SharedFixtureTestSuite) TestGeneratedCodeStructure(t *gotest.T) {
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "PGFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/fixtures",
 					TransferFields: []string{"ConnStr"},
 				},
 				{
 					Identifier:     "RedisFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/redis",
 					TransferFields: []string{"Addr"},
 				},
@@ -561,11 +501,13 @@ func (s *SharedFixtureTestSuite) TestIntegrationGeneratedSetupBinary(t *gotest.T
 			fixtures := []gotestgen.SharedFixtureInfo{
 				{
 					Identifier:     "PostgresFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/project/tests/fixtures",
 					TransferFields: []string{"DSN"},
 				},
 				{
 					Identifier:     "GCSFixture",
+					HasAfterAll:    true,
 					PkgPath:        "github.com/example/project/tests/gcs",
 					TransferFields: []string{"Endpoint", "Bucket"},
 				},

@@ -1,10 +1,13 @@
 ---
-title: "Readable Go Tests with BDD-Style Subtests"
+title: "Readable Go tests with BDD-style subtests"
 date: 2026-07-08
 description: "Test names like TestCreateUser_WhenEmailInvalid_ReturnsError are hard to scan. BDD-style labeled subtests turn Go tests into living documentation."
+desk: "Guides"
+topic: "Writing tests"
+floor: 3
+short: "Name conditions and behaviors with When and It."
 tags: ["Testing"]
 keywords: ["go bdd", "bdd go testing", "readable go tests", "go subtests", "ginkgo alternative"]
-cta_text: "Turn your next test suite into a readable spec with gotest spec."
 aliases: ["/blog/readable-tests-with-bdd.html"]
 ---
 
@@ -17,7 +20,7 @@ When a test fails in CI, the first thing you read is its name. And for most Go p
 
 You can decode it. `TestCreateUser` is the subject, `WhenEmailInvalid` is the condition, `ReturnsError` is the expectation. But it takes a moment. And when you're scanning twenty failures across five packages, those moments add up.
 
-This post looks at why Go test output is hard to read at scale, how BDD-style structure helps, and what it takes to turn test runs into something that reads like a specification.
+Try reading a failure without opening the test file. Can you tell which input triggered it and what should have happened?
 
 ## The Go test naming problem
 
@@ -135,17 +138,17 @@ A few things to notice:
 The structure in the code is only half the value. The other half is what you see when the tests run. `gotest spec` transforms the test output into an indented tree:
 
 {{< spec title="gotest spec ./..." >}}
-<span class="t-suite">UserService</span> <span class="t-time">(136ms)</span>
+<span class="t-suite">UserService</span> — 4 passed <span class="t-time">(136ms)</span>
   <span class="t-test">Create</span> <span class="t-time">(130ms)</span>
-    <span class="t-when">email is valid</span> <span class="t-time">(129ms)</span>
-      <span class="t-pass">✓</span> creates the user <span class="t-time">(8ms)</span>
-      <span class="t-pass">✓</span> sends a welcome email <span class="t-time">(120ms)</span>
-    <span class="t-when">email already exists</span> <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> returns ErrDuplicate <span class="t-time">(<1ms)</span>
+    <span class="t-when">when email is valid</span>
+      <span class="t-pass">✓</span> creates the user
+      <span class="t-pass">✓</span> sends a welcome email
+    <span class="t-when">when email already exists</span>
+      <span class="t-pass">✓</span> returns ErrDuplicate
   <span class="t-test">Delete</span> <span class="t-time">(5ms)</span>
-    <span class="t-pass">✓</span> soft-deletes the user <span class="t-time">(5ms)</span>
+    <span class="t-pass">✓</span> soft-deletes the user
 
-<span class="t-summary">1 suites, 4 behaviors: 4 passed</span>
+<span class="t-summary">1 suite, 4 behaviors: 4 passed</span>
 {{< /spec >}}
 
 Compare this with the `gotest ./... -v` output for the same tests — the standard verbose stream, since suites run through the `gotest` runner. The spec output is:
@@ -157,17 +160,17 @@ Compare this with the `gotest ./... -v` output for the same tests — the standa
 When a test fails, the tree structure tells you exactly where:
 
 {{< spec title="gotest spec ./..." >}}
-<span class="t-suite">UserService</span> <span class="t-time">(136ms)</span>
+<span class="t-suite">UserService</span> — 3 passed, <span class="t-fail">1 failed</span> <span class="t-time">(136ms)</span>
   <span class="t-test">Create</span> <span class="t-time">(130ms)</span>
-    <span class="t-when">email is valid</span> <span class="t-time">(129ms)</span>
-      <span class="t-pass">✓</span> creates the user <span class="t-time">(8ms)</span>
-      <span class="t-fail">✗</span> sends a welcome email <span class="t-time">(120ms)</span>
-    <span class="t-when">email already exists</span> <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> returns ErrDuplicate <span class="t-time">(<1ms)</span>
+    <span class="t-when">when email is valid</span>
+      <span class="t-pass">✓</span> creates the user
+      <span class="t-fail">✗</span> sends a welcome email
+    <span class="t-when">when email already exists</span>
+      <span class="t-pass">✓</span> returns ErrDuplicate
   <span class="t-test">Delete</span> <span class="t-time">(5ms)</span>
-    <span class="t-pass">✓</span> soft-deletes the user <span class="t-time">(5ms)</span>
+    <span class="t-pass">✓</span> soft-deletes the user
 
-<span class="t-summary">1 suites, 4 behaviors: 3 passed, <span class="t-fail">1 failed</span></span>
+<span class="t-summary">1 suite, 4 behaviors: 3 passed, <span class="t-fail">1 failed</span></span>
 {{< /spec >}}
 
 The red cross at "sends a welcome email" under "email is valid" is a sentence: *UserService Create, when email is valid, fails to send a welcome email.* You know what's broken without reading any code.
@@ -199,16 +202,16 @@ func (s *OrderServiceTestSuite) TestCheckout(t *gotest.T) {
 The spec output reflects the nesting:
 
 {{< spec title="gotest spec ./..." >}}
-<span class="t-suite">OrderService</span> <span class="t-time">(19ms)</span>
+<span class="t-suite">OrderService</span> — 3 passed <span class="t-time">(19ms)</span>
   <span class="t-test">Checkout</span> <span class="t-time">(18ms)</span>
-    <span class="t-when">the cart is not empty</span> <span class="t-time">(17ms)</span>
-      <span class="t-when">payment succeeds</span> <span class="t-time">(15ms)</span>
-        <span class="t-pass">✓</span> creates an order <span class="t-time">(12ms)</span>
-        <span class="t-pass">✓</span> clears the cart <span class="t-time">(3ms)</span>
-      <span class="t-when">payment fails</span> <span class="t-time">(2ms)</span>
-        <span class="t-pass">✓</span> does not create an order <span class="t-time">(2ms)</span>
+    <span class="t-when">when the cart is not empty</span>
+      <span class="t-when">when payment succeeds</span>
+        <span class="t-pass">✓</span> creates an order
+        <span class="t-pass">✓</span> clears the cart
+      <span class="t-when">when payment fails</span>
+        <span class="t-pass">✓</span> does not create an order
 
-<span class="t-summary">1 suites, 3 behaviors: 3 passed</span>
+<span class="t-summary">1 suite, 3 behaviors: 3 passed</span>
 {{< /spec >}}
 
 Each level of `When` narrows the context. The spec reads as a decision tree: checkout, when the cart is not empty, when payment succeeds, creates an order. You can trace any path from root to leaf and get a complete behavioral statement.

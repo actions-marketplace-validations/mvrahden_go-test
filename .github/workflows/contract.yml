@@ -18,7 +18,12 @@ on:
       - go.mod
       - go.sum
       - vscode-gotest/**
+      - examples/**
+      - skills/**
       - .github/workflows/contract.yml
+      - .github/actions/setup-go/**
+      - .github/actions/save-go-cache/**
+      - .github/gate.env
   push:
     branches: [main]
     paths:
@@ -28,24 +33,31 @@ on:
       - go.mod
       - go.sum
       - vscode-gotest/**
+      - examples/**
+      - skills/**
       - .github/workflows/contract.yml
+      - .github/actions/setup-go/**
+      - .github/actions/save-go-cache/**
+      - .github/gate.env
+
+permissions:
+  contents: read
 
 concurrency:
   group: contract-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   contract:
     runs-on: ubuntu-latest
+    timeout-minutes: 6
     defaults:
       run:
         working-directory: vscode-gotest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: "1.27"
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-go
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
           cache: npm
@@ -63,30 +75,41 @@ jobs:
         run: npm run contract:verify
       - name: Cross the process boundary for real
         run: npm run test:integration
+      - name: Bundle the skill as packaging does
+        run: node scripts/bundle-skill.mjs && test -f skills/writing-gotest-tests/SKILL.md
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/save-go-cache
 
   # The unit suite mocks node:child_process, so nothing in it crosses a real
   # process boundary. This job is the only place the extension spawns the actual
   # CLI on Windows — where the child-process APIs differ most from a developer's
   # machine, and where killProcessTree has no process-group path at all.
   #
-  # Integration only: contract:record/verify is a `git diff` against a recorded
-  # file, and a Windows checkout is CRLF (.gitattributes pins only *.snap to
-  # LF), so the diff would fail for line endings rather than for drift.
+  # It records the contract too: the checkout is LF (.gitattributes sets
+  # eol=lf), so contract:verify diffs content, and the recording has to come
+  # out the same on Windows as on Linux.
   contract-windows:
     runs-on: windows-latest
+    # Recording builds the CLI and runs it some thirty times; a cold Windows
+    # runner takes about twice as long as Linux for that.
+    timeout-minutes: 12
     defaults:
       run:
         working-directory: vscode-gotest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: "1.27"
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-go
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: vscode-gotest/package-lock.json
       - run: npm ci
+      - name: Record the CLI contract
+        run: npm run contract:record
+      - name: Assert the recorded contract still means what we expect
+        run: npm test
+      - name: Fail on undeclared contract drift
+        run: npm run contract:verify
       - name: Cross the process boundary for real
         run: npm run test:integration

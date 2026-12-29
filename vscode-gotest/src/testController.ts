@@ -1,9 +1,15 @@
 import * as vscode from "vscode";
-import type { DiscoverBehavior } from "./types.js";
+import {
+  EXTERNAL_ID,
+  methodItemId,
+  suiteItemId,
+  type DiscoverBehavior,
+} from "./types.js";
 import * as path from "node:path";
 import type { DiscoveryCache } from "./discovery.js";
 import { TestResultStore, type TestResult } from "./testResultStore.js";
 import { type PathNode, buildPathTrie, collapsePathTrie } from "./pathTrie.js";
+import { tracked } from "./runStates.js";
 
 export class GoTestController implements vscode.Disposable {
   private static readonly MAX_DYNAMIC_SUBTESTS = 100;
@@ -20,6 +26,9 @@ export class GoTestController implements vscode.Disposable {
   // which of them parked themselves with t.Parallel.
   private pendingStarts = new Map<string, number>();
   private pendingPaused = new Set<string>();
+  // Every item in the tree by id, kept by attach and detach. A list because
+  // two modules can each hold a dir: item of the same id; the first answers.
+  private index = new Map<string, vscode.TestItem[]>();
 
   constructor(
     private readonly cache: DiscoveryCache,
@@ -42,6 +51,10 @@ export class GoTestController implements vscode.Disposable {
       token: vscode.CancellationToken,
     ) => Promise<void>,
     benchHandler?: (
+      request: vscode.TestRunRequest,
+      token: vscode.CancellationToken,
+    ) => Promise<void>,
+    fuzzHandler?: (
       request: vscode.TestRunRequest,
       token: vscode.CancellationToken,
     ) => Promise<void>,
@@ -88,6 +101,18 @@ export class GoTestController implements vscode.Disposable {
         (request, token) => benchHandler(request, token),
         false,
         new vscode.TestTag("benchmark"),
+      );
+    }
+
+    // Fuzz mirrors Bench: opt-in from the dropdown, offered only where fuzz
+    // targets are selected, never part of plain Run (which replays seeds).
+    if (fuzzHandler) {
+      this.controller.createRunProfile(
+        "Fuzz",
+        vscode.TestRunProfileKind.Run,
+        (request, token) => fuzzHandler(request, token),
+        false,
+        new vscode.TestTag("fuzz"),
       );
     }
 
@@ -201,7 +226,7 @@ export class GoTestController implements vscode.Disposable {
           }
           moduleItem.tags = [new vscode.TestTag("module")];
           moduleItem.description = "module";
-          target.add(moduleItem);
+          this.attach(target, moduleItem);
 
           // Build path trie within this module
           const trie = buildPathTrie(moduleRelEntries);
@@ -240,7 +265,7 @@ export class GoTestController implements vscode.Disposable {
               !seenModuleChildIds.has(child.id) &&
               !child.id.includes("/dynamic/")
             ) {
-              moduleItem!.children.delete(child.id);
+              this.detach(moduleItem!.children, child.id);
             }
           });
         }
@@ -284,7 +309,7 @@ export class GoTestController implements vscode.Disposable {
 
     this.controller.items.forEach((child) => {
       if (!rootIds.has(child.id) && !child.id.includes("/dynamic/")) {
-        this.controller.items.delete(child.id);
+        this.detach(this.controller.items, child.id);
       }
     });
   }
@@ -307,7 +332,7 @@ export class GoTestController implements vscode.Disposable {
     if (!dirItem) {
       dirItem = this.controller.createTestItem(dirId, node.segment);
     }
-    parent.add(dirItem);
+    this.attach(parent, dirItem);
 
     if (node.importPath) {
       this.addPackageItem(node.importPath, dirItem.children, seenIds);
@@ -328,7 +353,7 @@ export class GoTestController implements vscode.Disposable {
 
     dirItem.children.forEach((child) => {
       if (!seenChildIds.has(child.id) && !child.id.includes("/dynamic/")) {
-        dirItem.children.delete(child.id);
+        this.detach(dirItem.children, child.id);
       }
     });
   }
@@ -354,7 +379,7 @@ export class GoTestController implements vscode.Disposable {
     if (!item) {
       item = this.controller.createTestItem(id, name);
     }
-    this.controller.items.add(item);
+    this.attach(this.controller.items, item);
     return item.children;
   }
 
@@ -390,12 +415,13 @@ export class GoTestController implements vscode.Disposable {
     } else {
       pkgItem.error = undefined;
     }
-    parent.add(pkgItem);
+    this.attach(parent, pkgItem);
 
     const seenSuiteIds = new Set<string>();
 
     for (const suite of pkg.suites) {
-      const suiteId = `${importPath}/${suite.name}`;
+      const suiteId = suiteItemId(importPath, suite, pkg.suites);
+      const isTwin = suiteId.endsWith(EXTERNAL_ID);
       seenSuiteIds.add(suiteId);
 
       const suiteUri = vscode.Uri.file(path.join(pkg.dir, suite.file));
@@ -416,14 +442,15 @@ export class GoTestController implements vscode.Disposable {
         suite.excluded,
         suite.parallel,
         suite.guarded,
+        isTwin,
       );
       suiteItem.description = suite.guarded ? "guarded" : undefined;
-      pkgItem.children.add(suiteItem);
+      this.attach(pkgItem.children, suiteItem);
 
       const seenMethodIds = new Set<string>();
 
       for (const method of suite.methods) {
-        const methodId = `${suiteId}/${method.name}`;
+        const methodId = methodItemId(suiteId, method);
         seenMethodIds.add(methodId);
 
         const methodUri = vscode.Uri.file(path.join(pkg.dir, method.file));
@@ -454,7 +481,39 @@ export class GoTestController implements vscode.Disposable {
           methodUri,
           method.behaviorsComplete === false,
         );
-        suiteItem.children.add(methodItem);
+        this.attach(suiteItem.children, methodItem);
+      }
+
+      // Fuzz targets sit beside test methods in the tree; their names are
+      // disjoint by prefix (Fuzz* vs Test*), so they share the id
+      // namespace. Running one from the explorer replays its seed corpus
+      // as ordinary subtests — searching for new inputs is the CodeLens
+      // "Fuzz" action, deliberately not a Test Explorer run.
+      for (const fuzzer of suite.fuzzers ?? []) {
+        const fuzzerId = `${suiteId}/${fuzzer.name}`;
+        seenMethodIds.add(fuzzerId);
+
+        const fuzzerUri = vscode.Uri.file(path.join(pkg.dir, fuzzer.file));
+        let fuzzerItem = suiteItem.children.get(fuzzerId);
+        if (!fuzzerItem) {
+          fuzzerItem = this.controller.createTestItem(
+            fuzzerId,
+            fuzzer.name,
+            fuzzerUri,
+          );
+        }
+        fuzzerItem.range = new vscode.Range(
+          new vscode.Position(fuzzer.line - 1, fuzzer.col - 1),
+          new vscode.Position(fuzzer.line - 1, fuzzer.col - 1),
+        );
+        // The "fuzz" tag routes the item to the Fuzz run profile; plain Run
+        // still replays its seeds, since only "benchmark" is filtered there.
+        fuzzerItem.tags = [
+          ...this.buildTags(fuzzer.focused, fuzzer.excluded, fuzzer.parallel),
+          new vscode.TestTag("fuzz"),
+        ];
+        fuzzerItem.description = "fuzz";
+        this.attach(suiteItem.children, fuzzerItem);
       }
 
       // Benchmark methods sit beside tests and fuzzers under their suite —
@@ -483,13 +542,13 @@ export class GoTestController implements vscode.Disposable {
           ...this.buildTags(bench.focused, bench.excluded, bench.parallel),
         ];
         benchItem.description = "bench";
-        suiteItem.children.add(benchItem);
+        this.attach(suiteItem.children, benchItem);
       }
 
       suiteItem.children.forEach((child) => {
         if (!seenMethodIds.has(child.id) && !this.dynamicIds.has(child.id)) {
           this.forgetDynamic(child);
-          suiteItem.children.delete(child.id);
+          this.detach(suiteItem.children, child.id);
         }
       });
     }
@@ -497,7 +556,7 @@ export class GoTestController implements vscode.Disposable {
     pkgItem.children.forEach((child) => {
       if (!seenSuiteIds.has(child.id) && !this.dynamicIds.has(child.id)) {
         this.forgetDynamic(child);
-        pkgItem.children.delete(child.id);
+        this.detach(pkgItem.children, child.id);
       }
     });
   }
@@ -511,7 +570,7 @@ export class GoTestController implements vscode.Disposable {
     });
     for (const child of toDelete) {
       this.forgetDynamic(child);
-      item.children.delete(child.id);
+      this.detach(item.children, child.id);
     }
     if (this.dynamicOverflow.delete(item.id)) {
       item.description = undefined;
@@ -541,7 +600,7 @@ export class GoTestController implements vscode.Disposable {
 
     const item = this.controller.createTestItem(id, label, parentItem.uri);
     this.dynamicIds.add(id);
-    parentItem.children.add(item);
+    this.attach(parentItem.children, item);
     return item;
   }
 
@@ -568,7 +627,7 @@ export class GoTestController implements vscode.Disposable {
       notes.push(`${behaviors.length} behaviors (${shown.length} shown)`);
     }
     if (incomplete) {
-      notes.push("+ behaviors known only at run time");
+      notes.push("+ more named only while running");
     }
     parent.description = notes.length > 0 ? notes.join(", ") : undefined;
     for (const behavior of shown) {
@@ -587,7 +646,7 @@ export class GoTestController implements vscode.Disposable {
           new vscode.Position(behavior.line - 1, 0),
         );
       }
-      parent.children.add(item);
+      this.attach(parent.children, item);
       this.addBehaviors(item, behavior.children ?? [], uri);
     }
     // Behaviors that no longer exist in source go away; ones discovered at run
@@ -595,7 +654,7 @@ export class GoTestController implements vscode.Disposable {
     parent.children.forEach((child) => {
       if (!seen.has(child.id) && !this.dynamicIds.has(child.id)) {
         this.forgetDynamic(child);
-        parent.children.delete(child.id);
+        this.detach(parent.children, child.id);
       }
     });
   }
@@ -627,7 +686,7 @@ export class GoTestController implements vscode.Disposable {
     // the map for the rest of the session.
     this.pendingStarts.clear();
     this.pendingPaused.clear();
-    return this.controller.createTestRun(request, name);
+    return tracked(this.controller.createTestRun(request, name));
   }
 
   findItem(id: string): vscode.TestItem | undefined {
@@ -636,7 +695,44 @@ export class GoTestController implements vscode.Disposable {
     // results, say — would otherwise search an empty tree and conclude the
     // tests no longer exist.
     this.flushPendingRebuild();
-    return this.findItemRecursive(this.controller.items, id);
+    return this.index.get(id)?.[0];
+  }
+
+  // attach adds item to a collection of the tree and to the index. Callers
+  // reuse the item a collection holds under the id, so nothing is replaced.
+  private attach(
+    collection: vscode.TestItemCollection,
+    item: vscode.TestItem,
+  ): void {
+    collection.add(item);
+    this.indexItem(item);
+  }
+
+  // detach deletes an item from a collection, its subtree from the index.
+  private detach(collection: vscode.TestItemCollection, id: string): void {
+    const item = collection.get(id);
+    if (item) this.unindex(item);
+    collection.delete(id);
+  }
+
+  // indexItem records an item and, when it is new to the index, the children
+  // it already holds; a re-added item's subtree is indexed already.
+  private indexItem(item: vscode.TestItem): void {
+    const list = this.index.get(item.id);
+    if (list?.includes(item)) return;
+    if (list) list.push(item);
+    else this.index.set(item.id, [item]);
+    item.children.forEach((child) => this.indexItem(child));
+  }
+
+  private unindex(item: vscode.TestItem): void {
+    const list = this.index.get(item.id);
+    if (list) {
+      const rest = list.filter((i) => i !== item);
+      if (rest.length > 0) this.index.set(item.id, rest);
+      else this.index.delete(item.id);
+    }
+    item.children.forEach((child) => this.unindex(child));
   }
 
   // noteStart remembers when go test registered a node, so the terminal event
@@ -655,7 +751,7 @@ export class GoTestController implements vscode.Disposable {
 
   recordResult(
     itemId: string,
-    status: "pass" | "fail" | "skip",
+    status: TestResult["status"],
     duration?: number,
     endedAt?: number,
   ): void {
@@ -672,6 +768,19 @@ export class GoTestController implements vscode.Disposable {
 
   getResult(itemId: string): TestResult | undefined {
     return this.resultStore.get(itemId);
+  }
+
+  // forgetResult drops one item's stored verdict; its subtree's stay.
+  forgetResult(itemId: string): void {
+    if (this.resultStore.get(itemId)) this.resultStore.delete(itemId);
+  }
+
+  // invalidateResults marks a package's shown verdicts outdated; the stored
+  // ones are kept, so a reload restores them as before.
+  invalidateResults(importPath: string): void {
+    const item = this.findItem(importPath);
+    if (!item) return;
+    this.controller.invalidateTestResults(item);
   }
 
   clearResults(item: vscode.TestItem): void {
@@ -691,24 +800,8 @@ export class GoTestController implements vscode.Disposable {
     this.disposables = [];
     this.pendingStarts.clear();
     this.pendingPaused.clear();
+    this.index.clear();
     this.controller.dispose();
-  }
-
-  private findItemRecursive(
-    collection: vscode.TestItemCollection,
-    id: string,
-  ): vscode.TestItem | undefined {
-    const direct = collection.get(id);
-    if (direct) {
-      return direct;
-    }
-    let found: vscode.TestItem | undefined;
-    collection.forEach((item) => {
-      if (!found) {
-        found = this.findItemRecursive(item.children, id);
-      }
-    });
-    return found;
   }
 
   private buildTags(
@@ -716,6 +809,7 @@ export class GoTestController implements vscode.Disposable {
     excluded: boolean,
     parallel: boolean,
     guarded?: boolean,
+    external?: boolean,
   ): readonly vscode.TestTag[] {
     const tags: vscode.TestTag[] = [];
     if (focused) {
@@ -729,6 +823,9 @@ export class GoTestController implements vscode.Disposable {
     }
     if (guarded) {
       tags.push(new vscode.TestTag("guarded"));
+    }
+    if (external) {
+      tags.push(new vscode.TestTag("external"));
     }
     return tags;
   }

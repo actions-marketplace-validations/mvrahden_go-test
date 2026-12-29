@@ -1,4 +1,4 @@
-package gotestgen //nolint:stdlib-test
+package gotestgen
 
 import (
 	"embed"
@@ -50,10 +50,11 @@ func loadAllTestPkgs() (map[string]*packages.Package, string, error) {
 	if err := os.WriteFile(filepath.Join(scratch, "go.mod"), goMod, 0600); err != nil {
 		return nil, "", err
 	}
-	if err := os.WriteFile(filepath.Join(scratch, "stub.go"), []byte("package testpkg\n\nimport _ \"github.com/mvrahden/go-test/pkg/gotest\"\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(scratch, "stub.go"), []byte("package testpkg\n\nimport (\n\t_ \"github.com/mvrahden/go-test/pkg/gotest\"\n\t_ \"github.com/mvrahden/go-test/pkg/gotestruntime\"\n)\n"), 0600); err != nil {
 		return nil, "", err
 	}
 
+	// The harness imports the runtime too, and its sums must be in the tidied go.sum.
 	cmd := exec.Command("go", "mod", "tidy")
 	cmd.Dir = scratch
 	cmd.Env = append(os.Environ(), "GOWORK=off")
@@ -100,7 +101,7 @@ func loadAllTestPkgs() (map[string]*packages.Package, string, error) {
 	}
 
 	pkgs, err := packages.Load(&packages.Config{
-		Mode: packageEvalMode,
+		Mode: packageLoadMode | packages.NeedDeps,
 		Dir:  dir,
 		Env:  append(os.Environ(), "GOWORK=off"),
 	}, "./...")
@@ -152,7 +153,6 @@ type ExportCollector = collector
 type ExportRenderer = renderer
 
 // Function exports for all gotestgen test files (Tasks 10-12).
-var ExportPackageEvalMode = packageEvalMode
 var ExportIsInternalPkgPath = isInternalPkgPath
 
 // ExportMakeFixtureSpec creates a minimal FixtureSpec for validation testing.
@@ -162,4 +162,54 @@ func ExportMakeFixtureSpec(name string, kind gotestast.FixtureKind, hasBeforeAll
 		f.BeforeAll = types.NewFunc(token.NoPos, nil, "BeforeAll", nil)
 	}
 	return f
+}
+
+var ExportReportOrder = reportOrder
+
+// ExportBindAsGenerated loads the named test package as the generator does,
+// its dependencies known by export data alone, and binds it with a source
+// loader for them.
+func ExportBindAsGenerated(t testing.TB, name string) (*Binding, error) {
+	t.Helper()
+	if testPkgErr != nil {
+		t.Fatal(testPkgErr)
+	}
+	pkgs, err := packages.Load(&packages.Config{
+		Mode: packageLoadMode,
+		Dir:  filepath.Join(testPkgDir, name),
+		Env:  append(os.Environ(), "GOWORK=off"),
+	}, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pkgs) != 1 || len(pkgs[0].Errors) > 0 {
+		t.Fatalf("load %s: %v", name, pkgs)
+	}
+	c := NewCollector()
+	result := c.CollectSuiteSpecs(pkgs[0])
+	if len(result.Errs) > 0 {
+		t.Fatalf("collect %s: %v", name, result.Errs)
+	}
+	spec, err := c.ApplyTestSuiteSpecs(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bind(pkgs[0], newSourceLoader(nil, pkgs[0].Fset), spec.EffectiveTestSuites, result.Fixtures)
+}
+
+var (
+	ExportWithBuildTags      = withBuildTags
+	ExportTagsFromBuildFlags = tagsFromBuildFlags
+)
+
+var ExportCountStdlibTests = countStdlibTests
+
+// Bind is bind without a source loader.
+func Bind(targetPkg *packages.Package, suites []*gotestast.TestSuiteSpec, localFixtures []*gotestast.FixtureSpec) (*Binding, error) {
+	return bind(targetPkg, nil, suites, localFixtures)
+}
+
+// BuildFuzzTargets is buildFuzzTargets with the imports of a fresh file.
+func BuildFuzzTargets(pkg *packages.Package, suites gotestast.TestSuiteSpecSet) (*FuzzTargetSet, error) {
+	return buildFuzzTargets(pkg, suites, newImportSet(pkg.PkgPath))
 }

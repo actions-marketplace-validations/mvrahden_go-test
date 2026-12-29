@@ -267,7 +267,7 @@ func (f *BadSharedFixture) BeforeEach(ctx context.Context) error { return nil }
 			for _, fd := range fm.funcDecls {
 				pos, err := gotestast.DetermineFixtureHarness(fd, fm.pkg, spec)
 				if fd.Name.Name == "BeforeEach" {
-					gotest.ErrorContains(it, err, "must not have BeforeEach method")
+					gotest.ErrorContains(it, err, `shared fixture "BadSharedFixture" declares BeforeEach, but shared fixtures have no per-test hooks`)
 					gotest.Greater(it, pos, 0, "error position should be set")
 				}
 			}
@@ -294,7 +294,7 @@ func (f *BadSharedFixture) AfterEach(ctx context.Context) error { return nil }
 			for _, fd := range fm.funcDecls {
 				pos, err := gotestast.DetermineFixtureHarness(fd, fm.pkg, spec)
 				if fd.Name.Name == "AfterEach" {
-					gotest.ErrorContains(it, err, "must not have AfterEach method")
+					gotest.ErrorContains(it, err, `shared fixture "BadSharedFixture" declares AfterEach, but shared fixtures have no per-test hooks`)
 					gotest.Greater(it, pos, 0, "error position should be set")
 				}
 			}
@@ -1148,7 +1148,7 @@ func (s *SpecTestSuite) TestDetermineTestSuite(t *gotest.T) {
 	})
 
 	t.When("unexported suite type", func(w *gotest.T) {
-		w.It("is collected — the exported check moved to validation (case-less bases stay legal)", func(it *gotest.T) {
+		w.It("is collected — the exported and declares-a-case checks come later", func(it *gotest.T) {
 			pkg, genDecls := loadFixtureAST(it.T(), `
 				package testpkg
 				type myTestSuite struct{ Value string }
@@ -1187,6 +1187,13 @@ func (s *SpecTestSuite) TestDetermineTestSuite(t *gotest.T) {
 		})
 		w.It("rejects underscore-only prefix", func(it *gotest.T) {
 			gotest.False(it, gotestast.IS_TEST_SUITE.MatchString("_PrivateTestSuite"))
+			gotest.False(it, gotestast.IS_TEST_SUITE.MatchString("_X_MyTestSuite"))
+			gotest.True(it, gotestast.IS_TEST_SUITE.MatchString("X__MyTestSuite"))
+			gotest.True(it, gotestast.IS_TEST_SUITE.MatchString("Myƒƒ_GOTEST_TestSuite"))
+			gotest.False(it, gotestast.IS_TEST_SUITE.MatchString("TestSuite"))
+			gotest.False(it, gotestast.IS_TEST_SUITE.MatchString("MyTestSuiteX"))
+			gotest.True(it, gotestast.IS_TEST_CASE.MatchString("Test_x"))
+			gotest.False(it, gotestast.IS_TEST_CASE.MatchString("Testify"))
 		})
 	})
 }
@@ -1275,6 +1282,10 @@ func (s *GotestastTestSuite) TestRegexp(t *gotest.T) {
 		{"suite method rejects unexported names", gotestast.IS_TEST_SUITE_METHOD, []string{"TEST", "Test", "_Test", "ABCTestABC"}, nil},
 		{"suite method rejects lowercase prefix", gotestast.IS_TEST_SUITE_METHOD, []string{"x_TestFoo", "f_TestFoo"}, nil},
 		{"suite method matches exported names", gotestast.IS_TEST_SUITE_METHOD, []string{"X_TestFoo", "F_TestFoo", "TestFoo"}, []string{"X_TestFoo", "F_TestFoo", "TestFoo"}},
+		{"test case follows go test's rule after the prefix", gotestast.IS_TEST_CASE, []string{"Testify", "X_Testing", "TestX", "Test_x", "Test1", "TestÄ", "Testä"}, []string{"TestX", "Test_x", "Test1", "TestÄ"}},
+		{"benchmark follows go test's rule after the prefix", gotestast.IS_BENCHMARK, []string{"Benchmarked", "BenchmarkX", "Benchmark_x"}, []string{"BenchmarkX", "Benchmark_x"}},
+		{"fuzz follows go test's rule after the prefix", gotestast.IS_FUZZ, []string{"Fuzzy", "FuzzX", "F_Fuzz_x"}, []string{"FuzzX", "F_Fuzz_x"}},
+		{"suite method follows go test's rule after the prefix", gotestast.IS_TEST_SUITE_METHOD, []string{"Testify", "Benchmarked", "Fuzzy", "TestX", "BenchmarkX", "FuzzX"}, []string{"TestX", "BenchmarkX", "FuzzX"}},
 		{"suite rejects unexported or embedded TestSuite", gotestast.IS_TEST_SUITE, []string{"TESTSUITE", "TestSuite", "_TestSuite", "ABCTestSuiteABC"}, nil},
 		{"suite rejects generated harness names", gotestast.IS_TEST_SUITE, []string{"ƒƒ_GOTEST_ABCTestSuite", "ƒƒ_GOTEST_F_ABCTestSuite"}, nil},
 		{"suite matches exported TestSuite types", gotestast.IS_TEST_SUITE, []string{"X_FooTestSuite", "F_FooTestSuite", "FooTestSuite", "Foo_TestSuite"}, []string{

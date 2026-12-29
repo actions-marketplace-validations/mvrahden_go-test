@@ -1,0 +1,13 @@
+Expect: ^FAIL .*conformance/discovery DiscoveryFocus .* / a focused fuzz method in one package skips every unfocused suite in the others \(
+Clause: when a run holds a focused method → a focused fuzz method in one package skips every unfocused suite in the others
+--- a/internal/gotestast/spec.go
++++ b/internal/gotestast/spec.go
+@@ -86,7 +86,7 @@
+ 		return false
+ 	}
+ 	focused := func(m *TestSuiteMethod) bool { return m.IsFocused() }
+-	return slices.ContainsFunc(ts.th.TestCases, focused) || slices.ContainsFunc(ts.th.Benchmarks, focused) || slices.ContainsFunc(ts.th.Fuzzers, focused)
++	return slices.ContainsFunc(ts.th.TestCases, focused) || slices.ContainsFunc(ts.th.Benchmarks, focused)
+ }
+
+ // splitBy puts the elements pred holds for into yes and the others into no;

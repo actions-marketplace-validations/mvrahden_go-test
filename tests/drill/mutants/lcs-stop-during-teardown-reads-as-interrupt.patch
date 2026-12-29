@@ -1,0 +1,13 @@
+Expect: ^FAIL .*conformance/lifecycle .* / exits 0 and lets the AfterAll finish \(
+Clause: when a passing run is interrupted while its shared fixture's AfterAll runs → exits 0 and lets the AfterAll finish
+--- a/internal/gotestrunner/dispatch.go
++++ b/internal/gotestrunner/dispatch.go
+@@ -515,7 +515,7 @@
+ 		applyDeadlineFailure(c, &result, r.cfg, dispatchErr, nil, r.locks.cutWait())
+ 	} else {
+ 		c.Finalize()
+-		exitCode := exitCodeAfterDispatch(c.WorstExitCode(), dispatchErr)
++		exitCode := exitCodeAfterDispatch(c.WorstExitCode(), r.cfgCtx.Err())
+ 		if r.fixtures.failedSetup() && exitCode == 0 {
+ 			exitCode = 1
+ 		}

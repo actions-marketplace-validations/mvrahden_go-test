@@ -1,10 +1,13 @@
 ---
-title: "Contract Testing Go Interfaces with Generic Test Suites"
+title: "Contract testing Go interfaces with generic test suites"
 date: 2026-07-21
-description: "Go interface contract testing with generics: define the contract in one test suite, instantiate it for every implementation, and catch drift as it happens."
+description: "Run the same Get, Put and Delete checks against each storage implementation using a generic Go test suite."
+desk: "Guides"
+topic: "Writing tests"
+floor: 6
+short: "One suite, run against every implementation of an interface."
 tags: ["Patterns"]
 keywords: ["go interface contract testing", "go generics test suite", "go test multiple implementations"]
-cta_text: "Turn your interfaces into verified contracts."
 ---
 
 Go interfaces define contracts. An `io.Reader` promises `Read(p []byte) (n int, err error)`. A `Storage` interface promises `Get`, `Put`, `Delete`. But who verifies that every implementation actually honors the contract? Usually, each implementation has its own tests, written independently, checking slightly different things. The contract drifts.
@@ -146,27 +149,27 @@ type SQLStorageTestSuite = StorageContractTestSuite[*SQLStorage]
 Each alias is a full, independent test suite. The code generator picks up each alias and generates the test wiring for it. The spec output shows each implementation separately:
 
 {{< spec title="gotest spec ./..." >}}
-MemoryStorage <span class="t-time">(2ms)</span>
+MemoryStorage — 6 passed <span class="t-time">(2ms)</span>
   Put <span class="t-time">(1ms)</span>
-    key is new <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> stores the value without error <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> makes the value retrievable <span class="t-time">(<1ms)</span>
-    key already exists <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> overwrites the value <span class="t-time">(<1ms)</span>
+    when key is new
+      <span class="t-pass">✓</span> stores the value without error
+      <span class="t-pass">✓</span> makes the value retrievable
+    when key already exists
+      <span class="t-pass">✓</span> overwrites the value
   Get <span class="t-time">(<1ms)</span>
-    key does not exist <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> returns ErrNotFound <span class="t-time">(<1ms)</span>
+    when key does not exist
+      <span class="t-pass">✓</span> returns ErrNotFound
   Delete <span class="t-time">(<1ms)</span>
-    key exists <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> removes the value <span class="t-time">(<1ms)</span>
-    key does not exist <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> returns no error <span class="t-time">(<1ms)</span>
+    when key exists
+      <span class="t-pass">✓</span> removes the value
+    when key does not exist
+      <span class="t-pass">✓</span> returns no error
 
-RedisStorage <span class="t-time">(48ms)</span>
+RedisStorage — 6 passed <span class="t-time">(48ms)</span>
   Put <span class="t-time">(23ms)</span>
-    key is new <span class="t-time">(14ms)</span>
-      <span class="t-pass">✓</span> stores the value without error <span class="t-time">(8ms)</span>
-      <span class="t-pass">✓</span> makes the value retrievable <span class="t-time">(6ms)</span>
+    when key is new
+      <span class="t-pass">✓</span> stores the value without error
+      <span class="t-pass">✓</span> makes the value retrievable
     ...
 {{< /spec >}}
 
@@ -174,7 +177,7 @@ Same contract, same behaviors, different implementations. If Redis handles delet
 
 ## Providing implementation-specific setup
 
-A type alias cannot add methods or fields of its own, so per-implementation setup lives on the generic suite itself. The straightforward way is a `BeforeAll` that picks the right constructor for the instantiated type:
+A type alias cannot add methods or fields of its own, so per-implementation setup lives on the generic suite itself. The straightforward way is a `BeforeAll` that picks the right constructor for the instantiated type, and fails by name for an alias it has no case for (rather than leaving `factory` nil for `BeforeEach` to panic on):
 
 ```go {title="storage_contract_test.go"}
 func (s *StorageContractTestSuite[T]) BeforeAll(t *gotest.T) {
@@ -183,6 +186,8 @@ func (s *StorageContractTestSuite[T]) BeforeAll(t *gotest.T) {
         s.factory = func() T { return any(NewMemoryStorage()).(T) }
     case *RedisStorage:
         s.factory = func() T { return any(NewRedisStorage(testRedisAddr)).(T) }
+    default:
+        gotest.Fail(t, "no constructor for %v: add a case to BeforeAll", reflect.TypeFor[T]())
     }
 }
 ```
@@ -203,7 +208,9 @@ type Indexable interface {
 type IndexContractTestSuite[T Indexable] struct{}
 
 func (s *IndexContractTestSuite[T]) SuiteConfig() gotest.SuiteConfig {
-    return gotest.SuiteConfig{Parallel: true}
+    cfg := gotest.DefaultSuiteConfig()
+    cfg.Parallel = true
+    return cfg
 }
 
 func (s *IndexContractTestSuite[T]) TestEmptyIndex(t *gotest.T) {
@@ -232,9 +239,9 @@ Two types, same contract, full parallel execution. The `SuiteConfig` method enab
 
 Generic suites are not universally applicable. The pattern has real constraints that are worth understanding before adopting it.
 
-### Same-package only
+### Methods live with the generic suite
 
-Generic aliases must live in the same package as the generic suite. Go only allows methods to be declared in the package that defines the type, and the generator discovers a suite's methods in the package where its aliases are declared — so the contract methods and the aliases that instantiate them have to travel together. gotest additionally requires generic aliases to live in the internal (white-box) test package: declaring one in an external `_test` package fails at generation time with *"generic alias suite … must not be in an external test package (pxtest); move it to the internal test file."* If the contract suite and the implementations are in different packages, the aliases must live alongside the generic suite definition.
+Go only allows methods to be declared in the package that defines the type, so the contract methods have to live with the generic suite. The aliases that instantiate it do not: they may sit in the same package, in another package, or in an external `_test` package, and the generator reads the suite's methods from the package that declares the generic suite. A contract suite can therefore ship in one package and be instantiated by each implementation's own tests.
 
 ### Factory pattern
 
@@ -254,7 +261,7 @@ gotest can generate a contract suite from an interface:
 gotest scaffold ./pkg/storage.Storage
 ```
 
-When the target type is an interface, this generates a generic contract suite — a `StorageContractTestSuite[T Storage]` with a `factory` field, a `BeforeEach`, and test method stubs for each method on the interface. You fill in the behavioral assertions and add a type alias per implementation; the generated file ends with a comment showing exactly that. The suite follows the same naming conventions as any other gotest suite, so the code generator picks up the aliases without additional configuration.
+When the target type is an interface, this generates a generic contract suite — a `StorageContractTestSuite[T Storage]` holding the subject, a `BeforeEach` that switches on the instantiated type to construct it, and test method stubs for each method on the interface. You fill in the behavioral assertions, add a type alias per implementation (the generated file ends with a comment showing exactly that) and a matching case to `BeforeEach`; an alias without one fails with a message naming the missing case. The suite follows the same naming conventions as any other gotest suite, so the code generator picks up the aliases without additional configuration.
 
 ## When to use contract testing
 

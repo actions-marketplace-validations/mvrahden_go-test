@@ -3,266 +3,38 @@
 package main
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	gotest "github.com/mvrahden/go-test/pkg/gotest"
-	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
-
 	sfpkg0 "github.com/example/project/tests/fixtures"
 	sfpkg1 "github.com/example/project/tests/redis"
+	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
 )
 
-func ƒquote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// ƒcommand is one runner instruction on stdin: start or tear down a set of
-// fixtures by state key, mid-run, at a window boundary.
-type ƒcommand struct {
-	Verb string   `json:"verb"`
-	Keys []string `json:"keys"`
-}
-
-func ƒhasKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
 func main() {
-	ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer ƒstop()
-
 	sf0 := &sfpkg0.PostgresFixture{}
-	ƒcfg_sf0 := gotest.DefaultFixtureConfig()
-
 	sf1 := &sfpkg1.RedisFixture{}
-	ƒcfg_sf1 := gotest.DefaultFixtureConfig()
-
-	ƒerrs := make([]error, 2)
-	ƒstarted := make([]bool, 2)
-	ƒtorn := make([]bool, 2)
-
-	ƒdone_sf0 := make(chan struct{})
-	ƒdone_sf1 := make(chan struct{})
-
-	ƒsetup_sf0 := func() {
-		if ƒstarted[0] {
-			return
-		}
-		ƒstarted[0] = true
-		defer close(ƒdone_sf0)
-		ƒerrs[0] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "PostgresFixture",
-			Timeout:    ƒcfg_sf0.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf0.Retries,
-			RetryDelay: ƒcfg_sf0.RetryDelay,
-			BeforeAll:  sf0.BeforeAll,
-		})
-		if ƒerrs[0] != nil {
-			return
-		}
+	gotestruntime.RunSharedFixtures(gotestruntime.SharedProgram{Fixtures: []gotestruntime.SharedFixture{
 		{
-			type transfer struct {
-				ConnStr interface{} `json:"ConnStr"`
-			}
-			b, err := json.Marshal(transfer{
-				ConnStr: sf0.ConnStr,
-			})
-			if err != nil {
-				ƒerrs[0] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "PostgresFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/project/tests/fixtures.PostgresFixture"), string(b))
-		}
-	}
-
-	ƒsetup_sf1 := func() {
-		if ƒstarted[1] {
-			return
-		}
-		ƒstarted[1] = true
-		defer close(ƒdone_sf1)
-		ƒerrs[1] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "RedisFixture",
-			Timeout:    ƒcfg_sf1.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf1.Retries,
-			RetryDelay: ƒcfg_sf1.RetryDelay,
-			BeforeAll:  sf1.BeforeAll,
-		})
-		if ƒerrs[1] != nil {
-			return
-		}
+			Name:      "PostgresFixture",
+			Key:       "github.com/example/project/tests/fixtures.PostgresFixture",
+			BeforeAll: sf0.BeforeAll,
+			AfterAll:  sf0.AfterAll,
+			State: func() any {
+				return struct {
+					ConnStr any `json:"ConnStr"`
+				}{sf0.ConnStr}
+			},
+		},
 		{
-			type transfer struct {
-				Addr interface{} `json:"Addr"`
-			}
-			b, err := json.Marshal(transfer{
-				Addr: sf1.Addr,
-			})
-			if err != nil {
-				ƒerrs[1] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "RedisFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/project/tests/redis.RedisFixture"), string(b))
-		}
-	}
-
-	ƒteardown_sf0 := func() bool {
-		if ƒtorn[0] || !ƒstarted[0] {
-			ƒtorn[0] = true
-			return false
-		}
-		ƒtorn[0] = true
-		if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "PostgresFixture",
-				Timeout:  ƒcfg_sf0.Timeout,
-				Budget:   0,
-				AfterAll: sf0.AfterAll,
-			})
-		}
-		return false
-	}
-
-	ƒteardown_sf1 := func() bool {
-		if ƒtorn[1] || !ƒstarted[1] {
-			ƒtorn[1] = true
-			return false
-		}
-		ƒtorn[1] = true
-		if ƒerrs[1] == nil || errors.Is(ƒerrs[1], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "RedisFixture",
-				Timeout:  ƒcfg_sf1.Timeout,
-				Budget:   0,
-				AfterAll: sf1.AfterAll,
-			})
-		}
-		return false
-	}
-
-	var ƒwg sync.WaitGroup
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf0()
-	}()
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf1()
-	}()
-
-	ƒwg.Wait()
-
-	ƒanyFailed := false
-	for _, e := range ƒerrs {
-		if e != nil {
-			ƒanyFailed = true
-			break
-		}
-	}
-	var ƒbudget time.Duration
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf1.Timeout)
-
-	ƒbudgetStr := ƒquote((ƒbudget + 30*time.Second).String())
-
-	if ƒanyFailed {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	} else {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	}
-
-	ƒteardownFailed := false
-	ƒcmds := make(chan ƒcommand)
-	go func() {
-		ƒsc := bufio.NewScanner(os.Stdin)
-		for ƒsc.Scan() {
-			var ƒc ƒcommand
-			if json.Unmarshal(ƒsc.Bytes(), &ƒc) != nil {
-				continue
-			}
-			select {
-			case ƒcmds <- ƒc:
-			case <-ƒctx.Done():
-				return
-			}
-		}
-	}()
-
-ƒloop:
-	for {
-		select {
-		case <-ƒctx.Done():
-			break ƒloop
-		case ƒc := <-ƒcmds:
-			var ƒcmdErrs []string
-			switch ƒc.Verb {
-			case "start":
-				if ƒhasKey(ƒc.Keys, "github.com/example/project/tests/fixtures.PostgresFixture") {
-					ƒsetup_sf0()
-					if ƒerrs[0] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "PostgresFixture: "+ƒerrs[0].Error())
-					}
-				}
-				if ƒhasKey(ƒc.Keys, "github.com/example/project/tests/redis.RedisFixture") {
-					ƒsetup_sf1()
-					if ƒerrs[1] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "RedisFixture: "+ƒerrs[1].Error())
-					}
-				}
-			case "teardown":
-				if ƒhasKey(ƒc.Keys, "github.com/example/project/tests/redis.RedisFixture") {
-					if ƒteardown_sf1() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "RedisFixture: teardown failed")
-					}
-				}
-				if ƒhasKey(ƒc.Keys, "github.com/example/project/tests/fixtures.PostgresFixture") {
-					if ƒteardown_sf0() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "PostgresFixture: teardown failed")
-					}
-				}
-			default:
-				ƒcmdErrs = append(ƒcmdErrs, "unknown verb: "+ƒc.Verb)
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":\"_cmd\",\"error\":%s}\n", ƒquote(strings.Join(ƒcmdErrs, "; ")))
-		}
-	}
-
-	if ƒteardown_sf1() {
-		ƒteardownFailed = true
-	}
-	if ƒteardown_sf0() {
-		ƒteardownFailed = true
-	}
-	if ƒanyFailed || ƒteardownFailed {
-		os.Exit(1)
-	}
+			Name:      "RedisFixture",
+			Key:       "github.com/example/project/tests/redis.RedisFixture",
+			BeforeAll: sf1.BeforeAll,
+			AfterAll:  sf1.AfterAll,
+			State: func() any {
+				return struct {
+					Addr any `json:"Addr"`
+				}{sf1.Addr}
+			},
+		},
+	}})
 }
 
 === SNAP TestGenerateSharedSetup/multiple_transfer_and_local_fields/serializes_only_transfer_fields ===
@@ -270,190 +42,26 @@ func main() {
 package main
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	gotest "github.com/mvrahden/go-test/pkg/gotest"
-	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
-
 	sfpkg0 "github.com/example/fixtures"
+	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
 )
 
-func ƒquote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// ƒcommand is one runner instruction on stdin: start or tear down a set of
-// fixtures by state key, mid-run, at a window boundary.
-type ƒcommand struct {
-	Verb string   `json:"verb"`
-	Keys []string `json:"keys"`
-}
-
-func ƒhasKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
 func main() {
-	ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer ƒstop()
-
 	sf0 := &sfpkg0.PostgresFixture{}
-	ƒcfg_sf0 := gotest.DefaultFixtureConfig()
-
-	ƒerrs := make([]error, 1)
-	ƒstarted := make([]bool, 1)
-	ƒtorn := make([]bool, 1)
-
-	ƒdone_sf0 := make(chan struct{})
-
-	ƒsetup_sf0 := func() {
-		if ƒstarted[0] {
-			return
-		}
-		ƒstarted[0] = true
-		defer close(ƒdone_sf0)
-		ƒerrs[0] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "PostgresFixture",
-			Timeout:    ƒcfg_sf0.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf0.Retries,
-			RetryDelay: ƒcfg_sf0.RetryDelay,
-			BeforeAll:  sf0.BeforeAll,
-		})
-		if ƒerrs[0] != nil {
-			return
-		}
+	gotestruntime.RunSharedFixtures(gotestruntime.SharedProgram{Fixtures: []gotestruntime.SharedFixture{
 		{
-			type transfer struct {
-				ConnStr interface{} `json:"ConnStr"`
-				Port    interface{} `json:"Port"`
-			}
-			b, err := json.Marshal(transfer{
-				ConnStr: sf0.ConnStr,
-				Port:    sf0.Port,
-			})
-			if err != nil {
-				ƒerrs[0] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "PostgresFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/fixtures.PostgresFixture"), string(b))
-		}
-	}
-
-	ƒteardown_sf0 := func() bool {
-		if ƒtorn[0] || !ƒstarted[0] {
-			ƒtorn[0] = true
-			return false
-		}
-		ƒtorn[0] = true
-		if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "PostgresFixture",
-				Timeout:  ƒcfg_sf0.Timeout,
-				Budget:   0,
-				AfterAll: sf0.AfterAll,
-			})
-		}
-		return false
-	}
-
-	var ƒwg sync.WaitGroup
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf0()
-	}()
-
-	ƒwg.Wait()
-
-	ƒanyFailed := false
-	for _, e := range ƒerrs {
-		if e != nil {
-			ƒanyFailed = true
-			break
-		}
-	}
-	var ƒbudget time.Duration
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)
-
-	ƒbudgetStr := ƒquote((ƒbudget + 30*time.Second).String())
-
-	if ƒanyFailed {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	} else {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	}
-
-	ƒteardownFailed := false
-	ƒcmds := make(chan ƒcommand)
-	go func() {
-		ƒsc := bufio.NewScanner(os.Stdin)
-		for ƒsc.Scan() {
-			var ƒc ƒcommand
-			if json.Unmarshal(ƒsc.Bytes(), &ƒc) != nil {
-				continue
-			}
-			select {
-			case ƒcmds <- ƒc:
-			case <-ƒctx.Done():
-				return
-			}
-		}
-	}()
-
-ƒloop:
-	for {
-		select {
-		case <-ƒctx.Done():
-			break ƒloop
-		case ƒc := <-ƒcmds:
-			var ƒcmdErrs []string
-			switch ƒc.Verb {
-			case "start":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PostgresFixture") {
-					ƒsetup_sf0()
-					if ƒerrs[0] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "PostgresFixture: "+ƒerrs[0].Error())
-					}
-				}
-			case "teardown":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PostgresFixture") {
-					if ƒteardown_sf0() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "PostgresFixture: teardown failed")
-					}
-				}
-			default:
-				ƒcmdErrs = append(ƒcmdErrs, "unknown verb: "+ƒc.Verb)
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":\"_cmd\",\"error\":%s}\n", ƒquote(strings.Join(ƒcmdErrs, "; ")))
-		}
-	}
-
-	if ƒteardown_sf0() {
-		ƒteardownFailed = true
-	}
-	if ƒanyFailed || ƒteardownFailed {
-		os.Exit(1)
-	}
+			Name:      "PostgresFixture",
+			Key:       "github.com/example/fixtures.PostgresFixture",
+			BeforeAll: sf0.BeforeAll,
+			AfterAll:  sf0.AfterAll,
+			State: func() any {
+				return struct {
+					ConnStr any `json:"ConnStr"`
+					Port    any `json:"Port"`
+				}{sf0.ConnStr, sf0.Port}
+			},
+		},
+	}})
 }
 
 === SNAP TestGenerateSharedSetup/no_transfer_fields/generates_valid_Go_with_lifecycle_calls ===
@@ -461,175 +69,20 @@ func main() {
 package main
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	gotest "github.com/mvrahden/go-test/pkg/gotest"
-	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
-
 	sfpkg0 "github.com/example/fixtures"
+	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
 )
 
-func ƒquote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// ƒcommand is one runner instruction on stdin: start or tear down a set of
-// fixtures by state key, mid-run, at a window boundary.
-type ƒcommand struct {
-	Verb string   `json:"verb"`
-	Keys []string `json:"keys"`
-}
-
-func ƒhasKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
 func main() {
-	ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer ƒstop()
-
 	sf0 := &sfpkg0.SetupFixture{}
-	ƒcfg_sf0 := gotest.DefaultFixtureConfig()
-
-	ƒerrs := make([]error, 1)
-	ƒstarted := make([]bool, 1)
-	ƒtorn := make([]bool, 1)
-
-	ƒdone_sf0 := make(chan struct{})
-
-	ƒsetup_sf0 := func() {
-		if ƒstarted[0] {
-			return
-		}
-		ƒstarted[0] = true
-		defer close(ƒdone_sf0)
-		ƒerrs[0] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "SetupFixture",
-			Timeout:    ƒcfg_sf0.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf0.Retries,
-			RetryDelay: ƒcfg_sf0.RetryDelay,
-			BeforeAll:  sf0.BeforeAll,
-		})
-		if ƒerrs[0] != nil {
-			return
-		}
-		fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":{}}\n", ƒquote("github.com/example/fixtures.SetupFixture"))
-	}
-
-	ƒteardown_sf0 := func() bool {
-		if ƒtorn[0] || !ƒstarted[0] {
-			ƒtorn[0] = true
-			return false
-		}
-		ƒtorn[0] = true
-		if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "SetupFixture",
-				Timeout:  ƒcfg_sf0.Timeout,
-				Budget:   0,
-				AfterAll: sf0.AfterAll,
-			})
-		}
-		return false
-	}
-
-	var ƒwg sync.WaitGroup
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf0()
-	}()
-
-	ƒwg.Wait()
-
-	ƒanyFailed := false
-	for _, e := range ƒerrs {
-		if e != nil {
-			ƒanyFailed = true
-			break
-		}
-	}
-	var ƒbudget time.Duration
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)
-
-	ƒbudgetStr := ƒquote((ƒbudget + 30*time.Second).String())
-
-	if ƒanyFailed {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	} else {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	}
-
-	ƒteardownFailed := false
-	ƒcmds := make(chan ƒcommand)
-	go func() {
-		ƒsc := bufio.NewScanner(os.Stdin)
-		for ƒsc.Scan() {
-			var ƒc ƒcommand
-			if json.Unmarshal(ƒsc.Bytes(), &ƒc) != nil {
-				continue
-			}
-			select {
-			case ƒcmds <- ƒc:
-			case <-ƒctx.Done():
-				return
-			}
-		}
-	}()
-
-ƒloop:
-	for {
-		select {
-		case <-ƒctx.Done():
-			break ƒloop
-		case ƒc := <-ƒcmds:
-			var ƒcmdErrs []string
-			switch ƒc.Verb {
-			case "start":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.SetupFixture") {
-					ƒsetup_sf0()
-					if ƒerrs[0] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "SetupFixture: "+ƒerrs[0].Error())
-					}
-				}
-			case "teardown":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.SetupFixture") {
-					if ƒteardown_sf0() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "SetupFixture: teardown failed")
-					}
-				}
-			default:
-				ƒcmdErrs = append(ƒcmdErrs, "unknown verb: "+ƒc.Verb)
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":\"_cmd\",\"error\":%s}\n", ƒquote(strings.Join(ƒcmdErrs, "; ")))
-		}
-	}
-
-	if ƒteardown_sf0() {
-		ƒteardownFailed = true
-	}
-	if ƒanyFailed || ƒteardownFailed {
-		os.Exit(1)
-	}
+	gotestruntime.RunSharedFixtures(gotestruntime.SharedProgram{Fixtures: []gotestruntime.SharedFixture{
+		{
+			Name:      "SetupFixture",
+			Key:       "github.com/example/fixtures.SetupFixture",
+			BeforeAll: sf0.BeforeAll,
+			AfterAll:  sf0.AfterAll,
+		},
+	}})
 }
 
 === SNAP TestGenerateSharedSetup/single_fixture_with_one_transfer_field/generates_valid_Go_with_expected_structure ===
@@ -637,188 +90,25 @@ func main() {
 package main
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	gotest "github.com/mvrahden/go-test/pkg/gotest"
-	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
-
 	sfpkg0 "github.com/example/project/tests/fixtures"
+	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
 )
 
-func ƒquote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// ƒcommand is one runner instruction on stdin: start or tear down a set of
-// fixtures by state key, mid-run, at a window boundary.
-type ƒcommand struct {
-	Verb string   `json:"verb"`
-	Keys []string `json:"keys"`
-}
-
-func ƒhasKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
 func main() {
-	ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer ƒstop()
-
 	sf0 := &sfpkg0.PostgresFixture{}
-	ƒcfg_sf0 := gotest.DefaultFixtureConfig()
-
-	ƒerrs := make([]error, 1)
-	ƒstarted := make([]bool, 1)
-	ƒtorn := make([]bool, 1)
-
-	ƒdone_sf0 := make(chan struct{})
-
-	ƒsetup_sf0 := func() {
-		if ƒstarted[0] {
-			return
-		}
-		ƒstarted[0] = true
-		defer close(ƒdone_sf0)
-		ƒerrs[0] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "PostgresFixture",
-			Timeout:    ƒcfg_sf0.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf0.Retries,
-			RetryDelay: ƒcfg_sf0.RetryDelay,
-			BeforeAll:  sf0.BeforeAll,
-		})
-		if ƒerrs[0] != nil {
-			return
-		}
+	gotestruntime.RunSharedFixtures(gotestruntime.SharedProgram{Fixtures: []gotestruntime.SharedFixture{
 		{
-			type transfer struct {
-				ConnStr interface{} `json:"ConnStr"`
-			}
-			b, err := json.Marshal(transfer{
-				ConnStr: sf0.ConnStr,
-			})
-			if err != nil {
-				ƒerrs[0] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "PostgresFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/project/tests/fixtures.PostgresFixture"), string(b))
-		}
-	}
-
-	ƒteardown_sf0 := func() bool {
-		if ƒtorn[0] || !ƒstarted[0] {
-			ƒtorn[0] = true
-			return false
-		}
-		ƒtorn[0] = true
-		if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "PostgresFixture",
-				Timeout:  ƒcfg_sf0.Timeout,
-				Budget:   0,
-				AfterAll: sf0.AfterAll,
-			})
-		}
-		return false
-	}
-
-	var ƒwg sync.WaitGroup
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf0()
-	}()
-
-	ƒwg.Wait()
-
-	ƒanyFailed := false
-	for _, e := range ƒerrs {
-		if e != nil {
-			ƒanyFailed = true
-			break
-		}
-	}
-	var ƒbudget time.Duration
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)
-
-	ƒbudgetStr := ƒquote((ƒbudget + 30*time.Second).String())
-
-	if ƒanyFailed {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	} else {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	}
-
-	ƒteardownFailed := false
-	ƒcmds := make(chan ƒcommand)
-	go func() {
-		ƒsc := bufio.NewScanner(os.Stdin)
-		for ƒsc.Scan() {
-			var ƒc ƒcommand
-			if json.Unmarshal(ƒsc.Bytes(), &ƒc) != nil {
-				continue
-			}
-			select {
-			case ƒcmds <- ƒc:
-			case <-ƒctx.Done():
-				return
-			}
-		}
-	}()
-
-ƒloop:
-	for {
-		select {
-		case <-ƒctx.Done():
-			break ƒloop
-		case ƒc := <-ƒcmds:
-			var ƒcmdErrs []string
-			switch ƒc.Verb {
-			case "start":
-				if ƒhasKey(ƒc.Keys, "github.com/example/project/tests/fixtures.PostgresFixture") {
-					ƒsetup_sf0()
-					if ƒerrs[0] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "PostgresFixture: "+ƒerrs[0].Error())
-					}
-				}
-			case "teardown":
-				if ƒhasKey(ƒc.Keys, "github.com/example/project/tests/fixtures.PostgresFixture") {
-					if ƒteardown_sf0() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "PostgresFixture: teardown failed")
-					}
-				}
-			default:
-				ƒcmdErrs = append(ƒcmdErrs, "unknown verb: "+ƒc.Verb)
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":\"_cmd\",\"error\":%s}\n", ƒquote(strings.Join(ƒcmdErrs, "; ")))
-		}
-	}
-
-	if ƒteardown_sf0() {
-		ƒteardownFailed = true
-	}
-	if ƒanyFailed || ƒteardownFailed {
-		os.Exit(1)
-	}
+			Name:      "PostgresFixture",
+			Key:       "github.com/example/project/tests/fixtures.PostgresFixture",
+			BeforeAll: sf0.BeforeAll,
+			AfterAll:  sf0.AfterAll,
+			State: func() any {
+				return struct {
+					ConnStr any `json:"ConnStr"`
+				}{sf0.ConnStr}
+			},
+		},
+	}})
 }
 
 === SNAP TestGenerateSharedSetup/two_fixtures_from_same_package/deduplicates_the_import ===
@@ -826,265 +116,37 @@ func main() {
 package main
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	gotest "github.com/mvrahden/go-test/pkg/gotest"
-	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
-
 	sfpkg0 "github.com/example/shared"
+	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
 )
 
-func ƒquote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// ƒcommand is one runner instruction on stdin: start or tear down a set of
-// fixtures by state key, mid-run, at a window boundary.
-type ƒcommand struct {
-	Verb string   `json:"verb"`
-	Keys []string `json:"keys"`
-}
-
-func ƒhasKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
 func main() {
-	ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer ƒstop()
-
 	sf0 := &sfpkg0.PostgresFixture{}
-	ƒcfg_sf0 := gotest.DefaultFixtureConfig()
-
 	sf1 := &sfpkg0.RedisFixture{}
-	ƒcfg_sf1 := gotest.DefaultFixtureConfig()
-
-	ƒerrs := make([]error, 2)
-	ƒstarted := make([]bool, 2)
-	ƒtorn := make([]bool, 2)
-
-	ƒdone_sf0 := make(chan struct{})
-	ƒdone_sf1 := make(chan struct{})
-
-	ƒsetup_sf0 := func() {
-		if ƒstarted[0] {
-			return
-		}
-		ƒstarted[0] = true
-		defer close(ƒdone_sf0)
-		ƒerrs[0] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "PostgresFixture",
-			Timeout:    ƒcfg_sf0.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf0.Retries,
-			RetryDelay: ƒcfg_sf0.RetryDelay,
-			BeforeAll:  sf0.BeforeAll,
-		})
-		if ƒerrs[0] != nil {
-			return
-		}
+	gotestruntime.RunSharedFixtures(gotestruntime.SharedProgram{Fixtures: []gotestruntime.SharedFixture{
 		{
-			type transfer struct {
-				DSN interface{} `json:"DSN"`
-			}
-			b, err := json.Marshal(transfer{
-				DSN: sf0.DSN,
-			})
-			if err != nil {
-				ƒerrs[0] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "PostgresFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/shared.PostgresFixture"), string(b))
-		}
-	}
-
-	ƒsetup_sf1 := func() {
-		if ƒstarted[1] {
-			return
-		}
-		ƒstarted[1] = true
-		defer close(ƒdone_sf1)
-		ƒerrs[1] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "RedisFixture",
-			Timeout:    ƒcfg_sf1.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf1.Retries,
-			RetryDelay: ƒcfg_sf1.RetryDelay,
-			BeforeAll:  sf1.BeforeAll,
-		})
-		if ƒerrs[1] != nil {
-			return
-		}
+			Name:      "PostgresFixture",
+			Key:       "github.com/example/shared.PostgresFixture",
+			BeforeAll: sf0.BeforeAll,
+			AfterAll:  sf0.AfterAll,
+			State: func() any {
+				return struct {
+					DSN any `json:"DSN"`
+				}{sf0.DSN}
+			},
+		},
 		{
-			type transfer struct {
-				Addr interface{} `json:"Addr"`
-			}
-			b, err := json.Marshal(transfer{
-				Addr: sf1.Addr,
-			})
-			if err != nil {
-				ƒerrs[1] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "RedisFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/shared.RedisFixture"), string(b))
-		}
-	}
-
-	ƒteardown_sf0 := func() bool {
-		if ƒtorn[0] || !ƒstarted[0] {
-			ƒtorn[0] = true
-			return false
-		}
-		ƒtorn[0] = true
-		if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "PostgresFixture",
-				Timeout:  ƒcfg_sf0.Timeout,
-				Budget:   0,
-				AfterAll: sf0.AfterAll,
-			})
-		}
-		return false
-	}
-
-	ƒteardown_sf1 := func() bool {
-		if ƒtorn[1] || !ƒstarted[1] {
-			ƒtorn[1] = true
-			return false
-		}
-		ƒtorn[1] = true
-		if ƒerrs[1] == nil || errors.Is(ƒerrs[1], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "RedisFixture",
-				Timeout:  ƒcfg_sf1.Timeout,
-				Budget:   0,
-				AfterAll: sf1.AfterAll,
-			})
-		}
-		return false
-	}
-
-	var ƒwg sync.WaitGroup
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf0()
-	}()
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf1()
-	}()
-
-	ƒwg.Wait()
-
-	ƒanyFailed := false
-	for _, e := range ƒerrs {
-		if e != nil {
-			ƒanyFailed = true
-			break
-		}
-	}
-	var ƒbudget time.Duration
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf1.Timeout)
-
-	ƒbudgetStr := ƒquote((ƒbudget + 30*time.Second).String())
-
-	if ƒanyFailed {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	} else {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	}
-
-	ƒteardownFailed := false
-	ƒcmds := make(chan ƒcommand)
-	go func() {
-		ƒsc := bufio.NewScanner(os.Stdin)
-		for ƒsc.Scan() {
-			var ƒc ƒcommand
-			if json.Unmarshal(ƒsc.Bytes(), &ƒc) != nil {
-				continue
-			}
-			select {
-			case ƒcmds <- ƒc:
-			case <-ƒctx.Done():
-				return
-			}
-		}
-	}()
-
-ƒloop:
-	for {
-		select {
-		case <-ƒctx.Done():
-			break ƒloop
-		case ƒc := <-ƒcmds:
-			var ƒcmdErrs []string
-			switch ƒc.Verb {
-			case "start":
-				if ƒhasKey(ƒc.Keys, "github.com/example/shared.PostgresFixture") {
-					ƒsetup_sf0()
-					if ƒerrs[0] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "PostgresFixture: "+ƒerrs[0].Error())
-					}
-				}
-				if ƒhasKey(ƒc.Keys, "github.com/example/shared.RedisFixture") {
-					ƒsetup_sf1()
-					if ƒerrs[1] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "RedisFixture: "+ƒerrs[1].Error())
-					}
-				}
-			case "teardown":
-				if ƒhasKey(ƒc.Keys, "github.com/example/shared.RedisFixture") {
-					if ƒteardown_sf1() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "RedisFixture: teardown failed")
-					}
-				}
-				if ƒhasKey(ƒc.Keys, "github.com/example/shared.PostgresFixture") {
-					if ƒteardown_sf0() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "PostgresFixture: teardown failed")
-					}
-				}
-			default:
-				ƒcmdErrs = append(ƒcmdErrs, "unknown verb: "+ƒc.Verb)
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":\"_cmd\",\"error\":%s}\n", ƒquote(strings.Join(ƒcmdErrs, "; ")))
-		}
-	}
-
-	if ƒteardown_sf1() {
-		ƒteardownFailed = true
-	}
-	if ƒteardown_sf0() {
-		ƒteardownFailed = true
-	}
-	if ƒanyFailed || ƒteardownFailed {
-		os.Exit(1)
-	}
+			Name:      "RedisFixture",
+			Key:       "github.com/example/shared.RedisFixture",
+			BeforeAll: sf1.BeforeAll,
+			AfterAll:  sf1.AfterAll,
+			State: func() any {
+				return struct {
+					Addr any `json:"Addr"`
+				}{sf1.Addr}
+			},
+		},
+	}})
 }
 
 === SNAP TestGeneratedCodeStructure/context_lifecycle/generates_context-aware_lifecycle_calls ===
@@ -1092,188 +154,25 @@ func main() {
 package main
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	gotest "github.com/mvrahden/go-test/pkg/gotest"
-	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
-
 	sfpkg0 "github.com/example/fixtures"
+	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
 )
 
-func ƒquote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// ƒcommand is one runner instruction on stdin: start or tear down a set of
-// fixtures by state key, mid-run, at a window boundary.
-type ƒcommand struct {
-	Verb string   `json:"verb"`
-	Keys []string `json:"keys"`
-}
-
-func ƒhasKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
 func main() {
-	ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer ƒstop()
-
 	sf0 := &sfpkg0.PGFixture{}
-	ƒcfg_sf0 := gotest.DefaultFixtureConfig()
-
-	ƒerrs := make([]error, 1)
-	ƒstarted := make([]bool, 1)
-	ƒtorn := make([]bool, 1)
-
-	ƒdone_sf0 := make(chan struct{})
-
-	ƒsetup_sf0 := func() {
-		if ƒstarted[0] {
-			return
-		}
-		ƒstarted[0] = true
-		defer close(ƒdone_sf0)
-		ƒerrs[0] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "PGFixture",
-			Timeout:    ƒcfg_sf0.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf0.Retries,
-			RetryDelay: ƒcfg_sf0.RetryDelay,
-			BeforeAll:  sf0.BeforeAll,
-		})
-		if ƒerrs[0] != nil {
-			return
-		}
+	gotestruntime.RunSharedFixtures(gotestruntime.SharedProgram{Fixtures: []gotestruntime.SharedFixture{
 		{
-			type transfer struct {
-				ConnStr interface{} `json:"ConnStr"`
-			}
-			b, err := json.Marshal(transfer{
-				ConnStr: sf0.ConnStr,
-			})
-			if err != nil {
-				ƒerrs[0] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "PGFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/fixtures.PGFixture"), string(b))
-		}
-	}
-
-	ƒteardown_sf0 := func() bool {
-		if ƒtorn[0] || !ƒstarted[0] {
-			ƒtorn[0] = true
-			return false
-		}
-		ƒtorn[0] = true
-		if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "PGFixture",
-				Timeout:  ƒcfg_sf0.Timeout,
-				Budget:   0,
-				AfterAll: sf0.AfterAll,
-			})
-		}
-		return false
-	}
-
-	var ƒwg sync.WaitGroup
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf0()
-	}()
-
-	ƒwg.Wait()
-
-	ƒanyFailed := false
-	for _, e := range ƒerrs {
-		if e != nil {
-			ƒanyFailed = true
-			break
-		}
-	}
-	var ƒbudget time.Duration
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)
-
-	ƒbudgetStr := ƒquote((ƒbudget + 30*time.Second).String())
-
-	if ƒanyFailed {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	} else {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	}
-
-	ƒteardownFailed := false
-	ƒcmds := make(chan ƒcommand)
-	go func() {
-		ƒsc := bufio.NewScanner(os.Stdin)
-		for ƒsc.Scan() {
-			var ƒc ƒcommand
-			if json.Unmarshal(ƒsc.Bytes(), &ƒc) != nil {
-				continue
-			}
-			select {
-			case ƒcmds <- ƒc:
-			case <-ƒctx.Done():
-				return
-			}
-		}
-	}()
-
-ƒloop:
-	for {
-		select {
-		case <-ƒctx.Done():
-			break ƒloop
-		case ƒc := <-ƒcmds:
-			var ƒcmdErrs []string
-			switch ƒc.Verb {
-			case "start":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					ƒsetup_sf0()
-					if ƒerrs[0] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: "+ƒerrs[0].Error())
-					}
-				}
-			case "teardown":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					if ƒteardown_sf0() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: teardown failed")
-					}
-				}
-			default:
-				ƒcmdErrs = append(ƒcmdErrs, "unknown verb: "+ƒc.Verb)
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":\"_cmd\",\"error\":%s}\n", ƒquote(strings.Join(ƒcmdErrs, "; ")))
-		}
-	}
-
-	if ƒteardown_sf0() {
-		ƒteardownFailed = true
-	}
-	if ƒanyFailed || ƒteardownFailed {
-		os.Exit(1)
-	}
+			Name:      "PGFixture",
+			Key:       "github.com/example/fixtures.PGFixture",
+			BeforeAll: sf0.BeforeAll,
+			AfterAll:  sf0.AfterAll,
+			State: func() any {
+				return struct {
+					ConnStr any `json:"ConnStr"`
+				}{sf0.ConnStr}
+			},
+		},
+	}})
 }
 
 === SNAP TestGeneratedCodeStructure/default_timeout/uses_default_fixture_config ===
@@ -1281,188 +180,25 @@ func main() {
 package main
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	gotest "github.com/mvrahden/go-test/pkg/gotest"
-	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
-
 	sfpkg0 "github.com/example/fixtures"
+	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
 )
 
-func ƒquote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// ƒcommand is one runner instruction on stdin: start or tear down a set of
-// fixtures by state key, mid-run, at a window boundary.
-type ƒcommand struct {
-	Verb string   `json:"verb"`
-	Keys []string `json:"keys"`
-}
-
-func ƒhasKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
 func main() {
-	ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer ƒstop()
-
 	sf0 := &sfpkg0.PGFixture{}
-	ƒcfg_sf0 := gotest.DefaultFixtureConfig()
-
-	ƒerrs := make([]error, 1)
-	ƒstarted := make([]bool, 1)
-	ƒtorn := make([]bool, 1)
-
-	ƒdone_sf0 := make(chan struct{})
-
-	ƒsetup_sf0 := func() {
-		if ƒstarted[0] {
-			return
-		}
-		ƒstarted[0] = true
-		defer close(ƒdone_sf0)
-		ƒerrs[0] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "PGFixture",
-			Timeout:    ƒcfg_sf0.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf0.Retries,
-			RetryDelay: ƒcfg_sf0.RetryDelay,
-			BeforeAll:  sf0.BeforeAll,
-		})
-		if ƒerrs[0] != nil {
-			return
-		}
+	gotestruntime.RunSharedFixtures(gotestruntime.SharedProgram{Fixtures: []gotestruntime.SharedFixture{
 		{
-			type transfer struct {
-				ConnStr interface{} `json:"ConnStr"`
-			}
-			b, err := json.Marshal(transfer{
-				ConnStr: sf0.ConnStr,
-			})
-			if err != nil {
-				ƒerrs[0] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "PGFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/fixtures.PGFixture"), string(b))
-		}
-	}
-
-	ƒteardown_sf0 := func() bool {
-		if ƒtorn[0] || !ƒstarted[0] {
-			ƒtorn[0] = true
-			return false
-		}
-		ƒtorn[0] = true
-		if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "PGFixture",
-				Timeout:  ƒcfg_sf0.Timeout,
-				Budget:   0,
-				AfterAll: sf0.AfterAll,
-			})
-		}
-		return false
-	}
-
-	var ƒwg sync.WaitGroup
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf0()
-	}()
-
-	ƒwg.Wait()
-
-	ƒanyFailed := false
-	for _, e := range ƒerrs {
-		if e != nil {
-			ƒanyFailed = true
-			break
-		}
-	}
-	var ƒbudget time.Duration
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)
-
-	ƒbudgetStr := ƒquote((ƒbudget + 30*time.Second).String())
-
-	if ƒanyFailed {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	} else {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	}
-
-	ƒteardownFailed := false
-	ƒcmds := make(chan ƒcommand)
-	go func() {
-		ƒsc := bufio.NewScanner(os.Stdin)
-		for ƒsc.Scan() {
-			var ƒc ƒcommand
-			if json.Unmarshal(ƒsc.Bytes(), &ƒc) != nil {
-				continue
-			}
-			select {
-			case ƒcmds <- ƒc:
-			case <-ƒctx.Done():
-				return
-			}
-		}
-	}()
-
-ƒloop:
-	for {
-		select {
-		case <-ƒctx.Done():
-			break ƒloop
-		case ƒc := <-ƒcmds:
-			var ƒcmdErrs []string
-			switch ƒc.Verb {
-			case "start":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					ƒsetup_sf0()
-					if ƒerrs[0] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: "+ƒerrs[0].Error())
-					}
-				}
-			case "teardown":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					if ƒteardown_sf0() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: teardown failed")
-					}
-				}
-			default:
-				ƒcmdErrs = append(ƒcmdErrs, "unknown verb: "+ƒc.Verb)
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":\"_cmd\",\"error\":%s}\n", ƒquote(strings.Join(ƒcmdErrs, "; ")))
-		}
-	}
-
-	if ƒteardown_sf0() {
-		ƒteardownFailed = true
-	}
-	if ƒanyFailed || ƒteardownFailed {
-		os.Exit(1)
-	}
+			Name:      "PGFixture",
+			Key:       "github.com/example/fixtures.PGFixture",
+			BeforeAll: sf0.BeforeAll,
+			AfterAll:  sf0.AfterAll,
+			State: func() any {
+				return struct {
+					ConnStr any `json:"ConnStr"`
+				}{sf0.ConnStr}
+			},
+		},
+	}})
 }
 
 === SNAP TestGeneratedCodeStructure/marshal_error_handling/generates_error_handling_for_marshal ===
@@ -1470,377 +206,25 @@ func main() {
 package main
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	gotest "github.com/mvrahden/go-test/pkg/gotest"
-	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
-
 	sfpkg0 "github.com/example/fixtures"
+	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
 )
 
-func ƒquote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// ƒcommand is one runner instruction on stdin: start or tear down a set of
-// fixtures by state key, mid-run, at a window boundary.
-type ƒcommand struct {
-	Verb string   `json:"verb"`
-	Keys []string `json:"keys"`
-}
-
-func ƒhasKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
 func main() {
-	ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer ƒstop()
-
 	sf0 := &sfpkg0.PGFixture{}
-	ƒcfg_sf0 := gotest.DefaultFixtureConfig()
-
-	ƒerrs := make([]error, 1)
-	ƒstarted := make([]bool, 1)
-	ƒtorn := make([]bool, 1)
-
-	ƒdone_sf0 := make(chan struct{})
-
-	ƒsetup_sf0 := func() {
-		if ƒstarted[0] {
-			return
-		}
-		ƒstarted[0] = true
-		defer close(ƒdone_sf0)
-		ƒerrs[0] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "PGFixture",
-			Timeout:    ƒcfg_sf0.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf0.Retries,
-			RetryDelay: ƒcfg_sf0.RetryDelay,
-			BeforeAll:  sf0.BeforeAll,
-		})
-		if ƒerrs[0] != nil {
-			return
-		}
+	gotestruntime.RunSharedFixtures(gotestruntime.SharedProgram{Fixtures: []gotestruntime.SharedFixture{
 		{
-			type transfer struct {
-				ConnStr interface{} `json:"ConnStr"`
-			}
-			b, err := json.Marshal(transfer{
-				ConnStr: sf0.ConnStr,
-			})
-			if err != nil {
-				ƒerrs[0] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "PGFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/fixtures.PGFixture"), string(b))
-		}
-	}
-
-	ƒteardown_sf0 := func() bool {
-		if ƒtorn[0] || !ƒstarted[0] {
-			ƒtorn[0] = true
-			return false
-		}
-		ƒtorn[0] = true
-		if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "PGFixture",
-				Timeout:  ƒcfg_sf0.Timeout,
-				Budget:   0,
-				AfterAll: sf0.AfterAll,
-			})
-		}
-		return false
-	}
-
-	var ƒwg sync.WaitGroup
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf0()
-	}()
-
-	ƒwg.Wait()
-
-	ƒanyFailed := false
-	for _, e := range ƒerrs {
-		if e != nil {
-			ƒanyFailed = true
-			break
-		}
-	}
-	var ƒbudget time.Duration
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)
-
-	ƒbudgetStr := ƒquote((ƒbudget + 30*time.Second).String())
-
-	if ƒanyFailed {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	} else {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	}
-
-	ƒteardownFailed := false
-	ƒcmds := make(chan ƒcommand)
-	go func() {
-		ƒsc := bufio.NewScanner(os.Stdin)
-		for ƒsc.Scan() {
-			var ƒc ƒcommand
-			if json.Unmarshal(ƒsc.Bytes(), &ƒc) != nil {
-				continue
-			}
-			select {
-			case ƒcmds <- ƒc:
-			case <-ƒctx.Done():
-				return
-			}
-		}
-	}()
-
-ƒloop:
-	for {
-		select {
-		case <-ƒctx.Done():
-			break ƒloop
-		case ƒc := <-ƒcmds:
-			var ƒcmdErrs []string
-			switch ƒc.Verb {
-			case "start":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					ƒsetup_sf0()
-					if ƒerrs[0] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: "+ƒerrs[0].Error())
-					}
-				}
-			case "teardown":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					if ƒteardown_sf0() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: teardown failed")
-					}
-				}
-			default:
-				ƒcmdErrs = append(ƒcmdErrs, "unknown verb: "+ƒc.Verb)
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":\"_cmd\",\"error\":%s}\n", ƒquote(strings.Join(ƒcmdErrs, "; ")))
-		}
-	}
-
-	if ƒteardown_sf0() {
-		ƒteardownFailed = true
-	}
-	if ƒanyFailed || ƒteardownFailed {
-		os.Exit(1)
-	}
-}
-
-=== SNAP TestGeneratedCodeStructure/retry_logic/delegates_setup_to_the_same_policy_the_in-process_DAG_runs ===
-// Code generated by "gotest (github.com/mvrahden/go-test)"; DO NOT EDIT.
-package main
-
-import (
-	"bufio"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	gotest "github.com/mvrahden/go-test/pkg/gotest"
-	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
-
-	sfpkg0 "github.com/example/fixtures"
-)
-
-func ƒquote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// ƒcommand is one runner instruction on stdin: start or tear down a set of
-// fixtures by state key, mid-run, at a window boundary.
-type ƒcommand struct {
-	Verb string   `json:"verb"`
-	Keys []string `json:"keys"`
-}
-
-func ƒhasKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
-func main() {
-	ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer ƒstop()
-
-	sf0 := &sfpkg0.PGFixture{}
-	ƒcfg_sf0 := gotest.DefaultFixtureConfig()
-
-	ƒerrs := make([]error, 1)
-	ƒstarted := make([]bool, 1)
-	ƒtorn := make([]bool, 1)
-
-	ƒdone_sf0 := make(chan struct{})
-
-	ƒsetup_sf0 := func() {
-		if ƒstarted[0] {
-			return
-		}
-		ƒstarted[0] = true
-		defer close(ƒdone_sf0)
-		ƒerrs[0] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "PGFixture",
-			Timeout:    ƒcfg_sf0.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf0.Retries,
-			RetryDelay: ƒcfg_sf0.RetryDelay,
-			BeforeAll:  sf0.BeforeAll,
-		})
-		if ƒerrs[0] != nil {
-			return
-		}
-		{
-			type transfer struct {
-				ConnStr interface{} `json:"ConnStr"`
-			}
-			b, err := json.Marshal(transfer{
-				ConnStr: sf0.ConnStr,
-			})
-			if err != nil {
-				ƒerrs[0] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "PGFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/fixtures.PGFixture"), string(b))
-		}
-	}
-
-	ƒteardown_sf0 := func() bool {
-		if ƒtorn[0] || !ƒstarted[0] {
-			ƒtorn[0] = true
-			return false
-		}
-		ƒtorn[0] = true
-		if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "PGFixture",
-				Timeout:  ƒcfg_sf0.Timeout,
-				Budget:   0,
-				AfterAll: sf0.AfterAll,
-			})
-		}
-		return false
-	}
-
-	var ƒwg sync.WaitGroup
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf0()
-	}()
-
-	ƒwg.Wait()
-
-	ƒanyFailed := false
-	for _, e := range ƒerrs {
-		if e != nil {
-			ƒanyFailed = true
-			break
-		}
-	}
-	var ƒbudget time.Duration
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)
-
-	ƒbudgetStr := ƒquote((ƒbudget + 30*time.Second).String())
-
-	if ƒanyFailed {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	} else {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	}
-
-	ƒteardownFailed := false
-	ƒcmds := make(chan ƒcommand)
-	go func() {
-		ƒsc := bufio.NewScanner(os.Stdin)
-		for ƒsc.Scan() {
-			var ƒc ƒcommand
-			if json.Unmarshal(ƒsc.Bytes(), &ƒc) != nil {
-				continue
-			}
-			select {
-			case ƒcmds <- ƒc:
-			case <-ƒctx.Done():
-				return
-			}
-		}
-	}()
-
-ƒloop:
-	for {
-		select {
-		case <-ƒctx.Done():
-			break ƒloop
-		case ƒc := <-ƒcmds:
-			var ƒcmdErrs []string
-			switch ƒc.Verb {
-			case "start":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					ƒsetup_sf0()
-					if ƒerrs[0] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: "+ƒerrs[0].Error())
-					}
-				}
-			case "teardown":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					if ƒteardown_sf0() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: teardown failed")
-					}
-				}
-			default:
-				ƒcmdErrs = append(ƒcmdErrs, "unknown verb: "+ƒc.Verb)
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":\"_cmd\",\"error\":%s}\n", ƒquote(strings.Join(ƒcmdErrs, "; ")))
-		}
-	}
-
-	if ƒteardown_sf0() {
-		ƒteardownFailed = true
-	}
-	if ƒanyFailed || ƒteardownFailed {
-		os.Exit(1)
-	}
+			Name:      "PGFixture",
+			Key:       "github.com/example/fixtures.PGFixture",
+			BeforeAll: sf0.BeforeAll,
+			AfterAll:  sf0.AfterAll,
+			State: func() any {
+				return struct {
+					ConnStr any `json:"ConnStr"`
+				}{sf0.ConnStr}
+			},
+		},
+	}})
 }
 
 === SNAP TestGeneratedCodeStructure/reverse_teardown_on_error/tears_down_sf0_in_reverse_order ===
@@ -1848,266 +232,38 @@ func main() {
 package main
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	gotest "github.com/mvrahden/go-test/pkg/gotest"
-	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
-
 	sfpkg0 "github.com/example/fixtures"
 	sfpkg1 "github.com/example/redis"
+	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
 )
 
-func ƒquote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// ƒcommand is one runner instruction on stdin: start or tear down a set of
-// fixtures by state key, mid-run, at a window boundary.
-type ƒcommand struct {
-	Verb string   `json:"verb"`
-	Keys []string `json:"keys"`
-}
-
-func ƒhasKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
 func main() {
-	ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer ƒstop()
-
 	sf0 := &sfpkg0.PGFixture{}
-	ƒcfg_sf0 := gotest.DefaultFixtureConfig()
-
 	sf1 := &sfpkg1.RedisFixture{}
-	ƒcfg_sf1 := gotest.DefaultFixtureConfig()
-
-	ƒerrs := make([]error, 2)
-	ƒstarted := make([]bool, 2)
-	ƒtorn := make([]bool, 2)
-
-	ƒdone_sf0 := make(chan struct{})
-	ƒdone_sf1 := make(chan struct{})
-
-	ƒsetup_sf0 := func() {
-		if ƒstarted[0] {
-			return
-		}
-		ƒstarted[0] = true
-		defer close(ƒdone_sf0)
-		ƒerrs[0] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "PGFixture",
-			Timeout:    ƒcfg_sf0.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf0.Retries,
-			RetryDelay: ƒcfg_sf0.RetryDelay,
-			BeforeAll:  sf0.BeforeAll,
-		})
-		if ƒerrs[0] != nil {
-			return
-		}
+	gotestruntime.RunSharedFixtures(gotestruntime.SharedProgram{Fixtures: []gotestruntime.SharedFixture{
 		{
-			type transfer struct {
-				ConnStr interface{} `json:"ConnStr"`
-			}
-			b, err := json.Marshal(transfer{
-				ConnStr: sf0.ConnStr,
-			})
-			if err != nil {
-				ƒerrs[0] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "PGFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/fixtures.PGFixture"), string(b))
-		}
-	}
-
-	ƒsetup_sf1 := func() {
-		if ƒstarted[1] {
-			return
-		}
-		ƒstarted[1] = true
-		defer close(ƒdone_sf1)
-		ƒerrs[1] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "RedisFixture",
-			Timeout:    ƒcfg_sf1.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf1.Retries,
-			RetryDelay: ƒcfg_sf1.RetryDelay,
-			BeforeAll:  sf1.BeforeAll,
-		})
-		if ƒerrs[1] != nil {
-			return
-		}
+			Name:      "PGFixture",
+			Key:       "github.com/example/fixtures.PGFixture",
+			BeforeAll: sf0.BeforeAll,
+			AfterAll:  sf0.AfterAll,
+			State: func() any {
+				return struct {
+					ConnStr any `json:"ConnStr"`
+				}{sf0.ConnStr}
+			},
+		},
 		{
-			type transfer struct {
-				Addr interface{} `json:"Addr"`
-			}
-			b, err := json.Marshal(transfer{
-				Addr: sf1.Addr,
-			})
-			if err != nil {
-				ƒerrs[1] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "RedisFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/redis.RedisFixture"), string(b))
-		}
-	}
-
-	ƒteardown_sf0 := func() bool {
-		if ƒtorn[0] || !ƒstarted[0] {
-			ƒtorn[0] = true
-			return false
-		}
-		ƒtorn[0] = true
-		if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "PGFixture",
-				Timeout:  ƒcfg_sf0.Timeout,
-				Budget:   0,
-				AfterAll: sf0.AfterAll,
-			})
-		}
-		return false
-	}
-
-	ƒteardown_sf1 := func() bool {
-		if ƒtorn[1] || !ƒstarted[1] {
-			ƒtorn[1] = true
-			return false
-		}
-		ƒtorn[1] = true
-		if ƒerrs[1] == nil || errors.Is(ƒerrs[1], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "RedisFixture",
-				Timeout:  ƒcfg_sf1.Timeout,
-				Budget:   0,
-				AfterAll: sf1.AfterAll,
-			})
-		}
-		return false
-	}
-
-	var ƒwg sync.WaitGroup
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf0()
-	}()
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf1()
-	}()
-
-	ƒwg.Wait()
-
-	ƒanyFailed := false
-	for _, e := range ƒerrs {
-		if e != nil {
-			ƒanyFailed = true
-			break
-		}
-	}
-	var ƒbudget time.Duration
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf1.Timeout)
-
-	ƒbudgetStr := ƒquote((ƒbudget + 30*time.Second).String())
-
-	if ƒanyFailed {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	} else {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	}
-
-	ƒteardownFailed := false
-	ƒcmds := make(chan ƒcommand)
-	go func() {
-		ƒsc := bufio.NewScanner(os.Stdin)
-		for ƒsc.Scan() {
-			var ƒc ƒcommand
-			if json.Unmarshal(ƒsc.Bytes(), &ƒc) != nil {
-				continue
-			}
-			select {
-			case ƒcmds <- ƒc:
-			case <-ƒctx.Done():
-				return
-			}
-		}
-	}()
-
-ƒloop:
-	for {
-		select {
-		case <-ƒctx.Done():
-			break ƒloop
-		case ƒc := <-ƒcmds:
-			var ƒcmdErrs []string
-			switch ƒc.Verb {
-			case "start":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					ƒsetup_sf0()
-					if ƒerrs[0] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: "+ƒerrs[0].Error())
-					}
-				}
-				if ƒhasKey(ƒc.Keys, "github.com/example/redis.RedisFixture") {
-					ƒsetup_sf1()
-					if ƒerrs[1] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "RedisFixture: "+ƒerrs[1].Error())
-					}
-				}
-			case "teardown":
-				if ƒhasKey(ƒc.Keys, "github.com/example/redis.RedisFixture") {
-					if ƒteardown_sf1() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "RedisFixture: teardown failed")
-					}
-				}
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					if ƒteardown_sf0() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: teardown failed")
-					}
-				}
-			default:
-				ƒcmdErrs = append(ƒcmdErrs, "unknown verb: "+ƒc.Verb)
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":\"_cmd\",\"error\":%s}\n", ƒquote(strings.Join(ƒcmdErrs, "; ")))
-		}
-	}
-
-	if ƒteardown_sf1() {
-		ƒteardownFailed = true
-	}
-	if ƒteardown_sf0() {
-		ƒteardownFailed = true
-	}
-	if ƒanyFailed || ƒteardownFailed {
-		os.Exit(1)
-	}
+			Name:      "RedisFixture",
+			Key:       "github.com/example/redis.RedisFixture",
+			BeforeAll: sf1.BeforeAll,
+			AfterAll:  sf1.AfterAll,
+			State: func() any {
+				return struct {
+					Addr any `json:"Addr"`
+				}{sf1.Addr}
+			},
+		},
+	}})
 }
 
 === SNAP TestGeneratedCodeStructure/state_key_format/uses_fully_qualified_package_path_and_identifier ===
@@ -2115,188 +271,25 @@ func main() {
 package main
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	gotest "github.com/mvrahden/go-test/pkg/gotest"
-	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
-
 	sfpkg0 "github.com/example/fixtures"
+	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
 )
 
-func ƒquote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// ƒcommand is one runner instruction on stdin: start or tear down a set of
-// fixtures by state key, mid-run, at a window boundary.
-type ƒcommand struct {
-	Verb string   `json:"verb"`
-	Keys []string `json:"keys"`
-}
-
-func ƒhasKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
 func main() {
-	ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer ƒstop()
-
 	sf0 := &sfpkg0.PGFixture{}
-	ƒcfg_sf0 := gotest.DefaultFixtureConfig()
-
-	ƒerrs := make([]error, 1)
-	ƒstarted := make([]bool, 1)
-	ƒtorn := make([]bool, 1)
-
-	ƒdone_sf0 := make(chan struct{})
-
-	ƒsetup_sf0 := func() {
-		if ƒstarted[0] {
-			return
-		}
-		ƒstarted[0] = true
-		defer close(ƒdone_sf0)
-		ƒerrs[0] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "PGFixture",
-			Timeout:    ƒcfg_sf0.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf0.Retries,
-			RetryDelay: ƒcfg_sf0.RetryDelay,
-			BeforeAll:  sf0.BeforeAll,
-		})
-		if ƒerrs[0] != nil {
-			return
-		}
+	gotestruntime.RunSharedFixtures(gotestruntime.SharedProgram{Fixtures: []gotestruntime.SharedFixture{
 		{
-			type transfer struct {
-				ConnStr interface{} `json:"ConnStr"`
-			}
-			b, err := json.Marshal(transfer{
-				ConnStr: sf0.ConnStr,
-			})
-			if err != nil {
-				ƒerrs[0] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "PGFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/fixtures.PGFixture"), string(b))
-		}
-	}
-
-	ƒteardown_sf0 := func() bool {
-		if ƒtorn[0] || !ƒstarted[0] {
-			ƒtorn[0] = true
-			return false
-		}
-		ƒtorn[0] = true
-		if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "PGFixture",
-				Timeout:  ƒcfg_sf0.Timeout,
-				Budget:   0,
-				AfterAll: sf0.AfterAll,
-			})
-		}
-		return false
-	}
-
-	var ƒwg sync.WaitGroup
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf0()
-	}()
-
-	ƒwg.Wait()
-
-	ƒanyFailed := false
-	for _, e := range ƒerrs {
-		if e != nil {
-			ƒanyFailed = true
-			break
-		}
-	}
-	var ƒbudget time.Duration
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)
-
-	ƒbudgetStr := ƒquote((ƒbudget + 30*time.Second).String())
-
-	if ƒanyFailed {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	} else {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	}
-
-	ƒteardownFailed := false
-	ƒcmds := make(chan ƒcommand)
-	go func() {
-		ƒsc := bufio.NewScanner(os.Stdin)
-		for ƒsc.Scan() {
-			var ƒc ƒcommand
-			if json.Unmarshal(ƒsc.Bytes(), &ƒc) != nil {
-				continue
-			}
-			select {
-			case ƒcmds <- ƒc:
-			case <-ƒctx.Done():
-				return
-			}
-		}
-	}()
-
-ƒloop:
-	for {
-		select {
-		case <-ƒctx.Done():
-			break ƒloop
-		case ƒc := <-ƒcmds:
-			var ƒcmdErrs []string
-			switch ƒc.Verb {
-			case "start":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					ƒsetup_sf0()
-					if ƒerrs[0] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: "+ƒerrs[0].Error())
-					}
-				}
-			case "teardown":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					if ƒteardown_sf0() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: teardown failed")
-					}
-				}
-			default:
-				ƒcmdErrs = append(ƒcmdErrs, "unknown verb: "+ƒc.Verb)
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":\"_cmd\",\"error\":%s}\n", ƒquote(strings.Join(ƒcmdErrs, "; ")))
-		}
-	}
-
-	if ƒteardown_sf0() {
-		ƒteardownFailed = true
-	}
-	if ƒanyFailed || ƒteardownFailed {
-		os.Exit(1)
-	}
+			Name:      "PGFixture",
+			Key:       "github.com/example/fixtures.PGFixture",
+			BeforeAll: sf0.BeforeAll,
+			AfterAll:  sf0.AfterAll,
+			State: func() any {
+				return struct {
+					ConnStr any `json:"ConnStr"`
+				}{sf0.ConnStr}
+			},
+		},
+	}})
 }
 
 === SNAP TestGeneratedCodeStructure/with_config_marker/uses_the_marker_config_for_the_timeout ===
@@ -2304,194 +297,26 @@ func main() {
 package main
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	gotest "github.com/mvrahden/go-test/pkg/gotest"
-	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
-
 	sfpkg0 "github.com/example/fixtures"
+	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
 )
 
-func ƒquote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// ƒcommand is one runner instruction on stdin: start or tear down a set of
-// fixtures by state key, mid-run, at a window boundary.
-type ƒcommand struct {
-	Verb string   `json:"verb"`
-	Keys []string `json:"keys"`
-}
-
-func ƒhasKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
 func main() {
-	ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer ƒstop()
-
 	sf0 := &sfpkg0.PGFixture{}
-	ƒcfg_sf0 := gotest.DefaultFixtureConfig()
-
-	ƒerrs := make([]error, 1)
-	ƒstarted := make([]bool, 1)
-	ƒtorn := make([]bool, 1)
-
-	ƒdone_sf0 := make(chan struct{})
-
-	ƒsetup_sf0 := func() {
-		if ƒstarted[0] {
-			return
-		}
-		ƒstarted[0] = true
-		defer close(ƒdone_sf0)
-		ƒcfg, ƒerr := gotestruntime.DeriveFixtureConfig("PGFixture", sf0.SharedFixtureConfig)
-		if ƒerr != nil {
-			ƒerrs[0] = ƒerr
-			return
-		}
-		ƒcfg_sf0 = ƒcfg
-		ƒerrs[0] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "PGFixture",
-			Timeout:    ƒcfg_sf0.Timeout,
-			Budget:     ƒcfg_sf0.Timeout,
-			Retries:    ƒcfg_sf0.Retries,
-			RetryDelay: ƒcfg_sf0.RetryDelay,
-			BeforeAll:  sf0.BeforeAll,
-		})
-		if ƒerrs[0] != nil {
-			return
-		}
+	gotestruntime.RunSharedFixtures(gotestruntime.SharedProgram{Fixtures: []gotestruntime.SharedFixture{
 		{
-			type transfer struct {
-				ConnStr interface{} `json:"ConnStr"`
-			}
-			b, err := json.Marshal(transfer{
-				ConnStr: sf0.ConnStr,
-			})
-			if err != nil {
-				ƒerrs[0] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "PGFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/fixtures.PGFixture"), string(b))
-		}
-	}
-
-	ƒteardown_sf0 := func() bool {
-		if ƒtorn[0] || !ƒstarted[0] {
-			ƒtorn[0] = true
-			return false
-		}
-		ƒtorn[0] = true
-		if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "PGFixture",
-				Timeout:  ƒcfg_sf0.Timeout,
-				Budget:   ƒcfg_sf0.Timeout,
-				AfterAll: sf0.AfterAll,
-			})
-		}
-		return false
-	}
-
-	var ƒwg sync.WaitGroup
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf0()
-	}()
-
-	ƒwg.Wait()
-
-	ƒanyFailed := false
-	for _, e := range ƒerrs {
-		if e != nil {
-			ƒanyFailed = true
-			break
-		}
-	}
-	var ƒbudget time.Duration
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)
-
-	ƒbudgetStr := ƒquote((ƒbudget + 30*time.Second).String())
-
-	if ƒanyFailed {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	} else {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	}
-
-	ƒteardownFailed := false
-	ƒcmds := make(chan ƒcommand)
-	go func() {
-		ƒsc := bufio.NewScanner(os.Stdin)
-		for ƒsc.Scan() {
-			var ƒc ƒcommand
-			if json.Unmarshal(ƒsc.Bytes(), &ƒc) != nil {
-				continue
-			}
-			select {
-			case ƒcmds <- ƒc:
-			case <-ƒctx.Done():
-				return
-			}
-		}
-	}()
-
-ƒloop:
-	for {
-		select {
-		case <-ƒctx.Done():
-			break ƒloop
-		case ƒc := <-ƒcmds:
-			var ƒcmdErrs []string
-			switch ƒc.Verb {
-			case "start":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					ƒsetup_sf0()
-					if ƒerrs[0] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: "+ƒerrs[0].Error())
-					}
-				}
-			case "teardown":
-				if ƒhasKey(ƒc.Keys, "github.com/example/fixtures.PGFixture") {
-					if ƒteardown_sf0() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "PGFixture: teardown failed")
-					}
-				}
-			default:
-				ƒcmdErrs = append(ƒcmdErrs, "unknown verb: "+ƒc.Verb)
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":\"_cmd\",\"error\":%s}\n", ƒquote(strings.Join(ƒcmdErrs, "; ")))
-		}
-	}
-
-	if ƒteardown_sf0() {
-		ƒteardownFailed = true
-	}
-	if ƒanyFailed || ƒteardownFailed {
-		os.Exit(1)
-	}
+			Name:      "PGFixture",
+			Key:       "github.com/example/fixtures.PGFixture",
+			Config:    sf0.SharedFixtureConfig,
+			BeforeAll: sf0.BeforeAll,
+			AfterAll:  sf0.AfterAll,
+			State: func() any {
+				return struct {
+					ConnStr any `json:"ConnStr"`
+				}{sf0.ConnStr}
+			},
+		},
+	}})
 }
 
 === SNAP TestIntegrationGeneratedSetupBinary/multi-fixture_setup_binary/generates_valid_Go_with_correct_structure ===
@@ -2499,267 +324,38 @@ func main() {
 package main
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	gotest "github.com/mvrahden/go-test/pkg/gotest"
-	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
-
 	sfpkg0 "github.com/example/project/tests/fixtures"
 	sfpkg1 "github.com/example/project/tests/gcs"
+	gotestruntime "github.com/mvrahden/go-test/pkg/gotestruntime"
 )
 
-func ƒquote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// ƒcommand is one runner instruction on stdin: start or tear down a set of
-// fixtures by state key, mid-run, at a window boundary.
-type ƒcommand struct {
-	Verb string   `json:"verb"`
-	Keys []string `json:"keys"`
-}
-
-func ƒhasKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
 func main() {
-	ƒctx, ƒstop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer ƒstop()
-
 	sf0 := &sfpkg0.PostgresFixture{}
-	ƒcfg_sf0 := gotest.DefaultFixtureConfig()
-
 	sf1 := &sfpkg1.GCSFixture{}
-	ƒcfg_sf1 := gotest.DefaultFixtureConfig()
-
-	ƒerrs := make([]error, 2)
-	ƒstarted := make([]bool, 2)
-	ƒtorn := make([]bool, 2)
-
-	ƒdone_sf0 := make(chan struct{})
-	ƒdone_sf1 := make(chan struct{})
-
-	ƒsetup_sf0 := func() {
-		if ƒstarted[0] {
-			return
-		}
-		ƒstarted[0] = true
-		defer close(ƒdone_sf0)
-		ƒerrs[0] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "PostgresFixture",
-			Timeout:    ƒcfg_sf0.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf0.Retries,
-			RetryDelay: ƒcfg_sf0.RetryDelay,
-			BeforeAll:  sf0.BeforeAll,
-		})
-		if ƒerrs[0] != nil {
-			return
-		}
+	gotestruntime.RunSharedFixtures(gotestruntime.SharedProgram{Fixtures: []gotestruntime.SharedFixture{
 		{
-			type transfer struct {
-				DSN interface{} `json:"DSN"`
-			}
-			b, err := json.Marshal(transfer{
-				DSN: sf0.DSN,
-			})
-			if err != nil {
-				ƒerrs[0] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "PostgresFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/project/tests/fixtures.PostgresFixture"), string(b))
-		}
-	}
-
-	ƒsetup_sf1 := func() {
-		if ƒstarted[1] {
-			return
-		}
-		ƒstarted[1] = true
-		defer close(ƒdone_sf1)
-		ƒerrs[1] = gotestruntime.RunFixtureSetup(ƒctx, gotestruntime.FixtureSetup{
-			Name:       "GCSFixture",
-			Timeout:    ƒcfg_sf1.Timeout,
-			Budget:     0,
-			Retries:    ƒcfg_sf1.Retries,
-			RetryDelay: ƒcfg_sf1.RetryDelay,
-			BeforeAll:  sf1.BeforeAll,
-		})
-		if ƒerrs[1] != nil {
-			return
-		}
+			Name:      "PostgresFixture",
+			Key:       "github.com/example/project/tests/fixtures.PostgresFixture",
+			BeforeAll: sf0.BeforeAll,
+			AfterAll:  sf0.AfterAll,
+			State: func() any {
+				return struct {
+					DSN any `json:"DSN"`
+				}{sf0.DSN}
+			},
+		},
 		{
-			type transfer struct {
-				Endpoint interface{} `json:"Endpoint"`
-				Bucket   interface{} `json:"Bucket"`
-			}
-			b, err := json.Marshal(transfer{
-				Endpoint: sf1.Endpoint,
-				Bucket:   sf1.Bucket,
-			})
-			if err != nil {
-				ƒerrs[1] = fmt.Errorf("marshal: %w", err)
-				fmt.Fprintf(os.Stderr, "GCSFixture: marshal: %v\n", err)
-				return
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":%s,\"state\":%s}\n", ƒquote("github.com/example/project/tests/gcs.GCSFixture"), string(b))
-		}
-	}
-
-	ƒteardown_sf0 := func() bool {
-		if ƒtorn[0] || !ƒstarted[0] {
-			ƒtorn[0] = true
-			return false
-		}
-		ƒtorn[0] = true
-		if ƒerrs[0] == nil || errors.Is(ƒerrs[0], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "PostgresFixture",
-				Timeout:  ƒcfg_sf0.Timeout,
-				Budget:   0,
-				AfterAll: sf0.AfterAll,
-			})
-		}
-		return false
-	}
-
-	ƒteardown_sf1 := func() bool {
-		if ƒtorn[1] || !ƒstarted[1] {
-			ƒtorn[1] = true
-			return false
-		}
-		ƒtorn[1] = true
-		if ƒerrs[1] == nil || errors.Is(ƒerrs[1], gotestruntime.ErrSetupOverran) {
-			return gotestruntime.RunFixtureTeardown(context.Background(), gotestruntime.FixtureTeardown{
-				Name:     "GCSFixture",
-				Timeout:  ƒcfg_sf1.Timeout,
-				Budget:   0,
-				AfterAll: sf1.AfterAll,
-			})
-		}
-		return false
-	}
-
-	var ƒwg sync.WaitGroup
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf0()
-	}()
-
-	ƒwg.Add(1)
-	go func() {
-		defer ƒwg.Done()
-		ƒsetup_sf1()
-	}()
-
-	ƒwg.Wait()
-
-	ƒanyFailed := false
-	for _, e := range ƒerrs {
-		if e != nil {
-			ƒanyFailed = true
-			break
-		}
-	}
-	var ƒbudget time.Duration
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf0.Timeout)
-
-	ƒbudget += gotestruntime.SupervisorBudget(ƒcfg_sf1.Timeout)
-
-	ƒbudgetStr := ƒquote((ƒbudget + 30*time.Second).String())
-
-	if ƒanyFailed {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"error\":\"one or more shared fixtures failed\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	} else {
-		fmt.Fprintf(os.Stdout, "{\"key\":\"_done\",\"teardownBudget\":%s}\n", ƒbudgetStr)
-	}
-
-	ƒteardownFailed := false
-	ƒcmds := make(chan ƒcommand)
-	go func() {
-		ƒsc := bufio.NewScanner(os.Stdin)
-		for ƒsc.Scan() {
-			var ƒc ƒcommand
-			if json.Unmarshal(ƒsc.Bytes(), &ƒc) != nil {
-				continue
-			}
-			select {
-			case ƒcmds <- ƒc:
-			case <-ƒctx.Done():
-				return
-			}
-		}
-	}()
-
-ƒloop:
-	for {
-		select {
-		case <-ƒctx.Done():
-			break ƒloop
-		case ƒc := <-ƒcmds:
-			var ƒcmdErrs []string
-			switch ƒc.Verb {
-			case "start":
-				if ƒhasKey(ƒc.Keys, "github.com/example/project/tests/fixtures.PostgresFixture") {
-					ƒsetup_sf0()
-					if ƒerrs[0] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "PostgresFixture: "+ƒerrs[0].Error())
-					}
-				}
-				if ƒhasKey(ƒc.Keys, "github.com/example/project/tests/gcs.GCSFixture") {
-					ƒsetup_sf1()
-					if ƒerrs[1] != nil {
-						ƒcmdErrs = append(ƒcmdErrs, "GCSFixture: "+ƒerrs[1].Error())
-					}
-				}
-			case "teardown":
-				if ƒhasKey(ƒc.Keys, "github.com/example/project/tests/gcs.GCSFixture") {
-					if ƒteardown_sf1() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "GCSFixture: teardown failed")
-					}
-				}
-				if ƒhasKey(ƒc.Keys, "github.com/example/project/tests/fixtures.PostgresFixture") {
-					if ƒteardown_sf0() {
-						ƒteardownFailed = true
-						ƒcmdErrs = append(ƒcmdErrs, "PostgresFixture: teardown failed")
-					}
-				}
-			default:
-				ƒcmdErrs = append(ƒcmdErrs, "unknown verb: "+ƒc.Verb)
-			}
-			fmt.Fprintf(os.Stdout, "{\"key\":\"_cmd\",\"error\":%s}\n", ƒquote(strings.Join(ƒcmdErrs, "; ")))
-		}
-	}
-
-	if ƒteardown_sf1() {
-		ƒteardownFailed = true
-	}
-	if ƒteardown_sf0() {
-		ƒteardownFailed = true
-	}
-	if ƒanyFailed || ƒteardownFailed {
-		os.Exit(1)
-	}
+			Name:      "GCSFixture",
+			Key:       "github.com/example/project/tests/gcs.GCSFixture",
+			BeforeAll: sf1.BeforeAll,
+			AfterAll:  sf1.AfterAll,
+			State: func() any {
+				return struct {
+					Endpoint any `json:"Endpoint"`
+					Bucket   any `json:"Bucket"`
+				}{sf1.Endpoint, sf1.Bucket}
+			},
+		},
+	}})
 }
 

@@ -11,6 +11,8 @@ import (
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ast/inspector"
+
+	"github.com/mvrahden/go-test/internal/typeclass"
 )
 
 func checkAssertionSimplify(pass *analysis.Pass, insp *inspector.Inspector, cl *claims) {
@@ -70,6 +72,9 @@ type conditionMapping struct {
 	target string
 	args   []ast.Expr
 	desc   string
+	// noFix, when set, is why the target is reported without a fix: it is
+	// not an equivalence of the source. Reports append it after a dash.
+	noFix string
 }
 
 func simplifyBoolAssertion(pass *analysis.Pass, call *ast.CallExpr, negated bool) {
@@ -81,6 +86,10 @@ func simplifyBoolAssertion(pass *analysis.Pass, call *ast.CallExpr, negated bool
 		return
 	}
 	source := pick(negated, "False", "True")
+	if m.noFix != "" {
+		report(pass, AssertionSimplify, call, "use %s instead of %s for %s — %s", m.target, source, m.desc, m.noFix)
+		return
+	}
 	emitSimplify(pass, call, source, m.target, append([]ast.Expr{call.Args[0]}, m.args...), call.Args[2:], m.desc)
 }
 
@@ -100,7 +109,7 @@ func mapBoolExpr(pass *analysis.Pass, expr ast.Expr, negated bool) (conditionMap
 		if m, ok := mapBoolExpr(pass, e.X, !negated); ok {
 			return m, true
 		}
-		return conditionMapping{pick(negated, "True", "False"), []ast.Expr{e.X}, "negation"}, true
+		return conditionMapping{target: pick(negated, "True", "False"), args: []ast.Expr{e.X}, desc: "negation"}, true
 
 	case *ast.BinaryExpr:
 		return mapBoolBinary(pass, e, negated)
@@ -119,55 +128,142 @@ func mapBoolBinary(pass *analysis.Pass, bin *ast.BinaryExpr, negated bool) (cond
 		if m, ok, handled := mapNilComparison(pass, left, right, negated, false); handled {
 			return m, ok
 		}
-		if m, ok := mapLenEqNeq(left, right, negated, false); ok {
+		if m, ok := mapLenEqNeq(pass, left, right, negated, false); ok {
 			return m, true
 		}
 		if m, ok := mapEmptyStrEqNeq(pass, left, right, negated, false); ok {
 			return m, true
 		}
-		l, r := constFirst(pass, left, right)
-		l, r, ok := unifyEqualOperands(pass, l, r)
-		if !ok {
-			return conditionMapping{}, false
-		}
-		return conditionMapping{pick(negated, "NotEqual", "Equal"), []ast.Expr{l, r}, "== comparison"}, true
+		return mapEquality(pass, left, right, negated, false)
 
 	case token.NEQ:
 		if m, ok, handled := mapNilComparison(pass, left, right, negated, true); handled {
 			return m, ok
 		}
-		if m, ok := mapLenEqNeq(left, right, negated, true); ok {
+		if m, ok := mapLenEqNeq(pass, left, right, negated, true); ok {
 			return m, true
 		}
 		if m, ok := mapEmptyStrEqNeq(pass, left, right, negated, true); ok {
 			return m, true
 		}
-		l, r := constFirst(pass, left, right)
-		l, r, ok := unifyEqualOperands(pass, l, r)
-		if !ok {
-			return conditionMapping{}, false
-		}
-		return conditionMapping{pick(negated, "Equal", "NotEqual"), []ast.Expr{l, r}, "!= comparison"}, true
+		return mapEquality(pass, left, right, negated, true)
 
 	case token.GTR:
-		if inner, ok := isLenCall(left); ok && isIntLit(right, 0) {
-			return conditionMapping{pick(negated, "Empty", "NotEmpty"), []ast.Expr{inner}, "len > 0 check"}, true
+		if inner, ok := isLenCall(left); ok && isIntLit(right, 0) && hasLength(pass, inner) {
+			return conditionMapping{target: pick(negated, "Empty", "NotEmpty"), args: []ast.Expr{inner}, desc: "len > 0 check"}, true
 		}
-		return conditionMapping{pick(negated, "LessOrEqual", "Greater"), []ast.Expr{left, right}, "> comparison"}, true
+		if mayBeFloat(pass, left) || mayBeFloat(pass, right) {
+			return conditionMapping{}, false
+		}
+		return conditionMapping{target: pick(negated, "LessOrEqual", "Greater"), args: []ast.Expr{left, right}, desc: "> comparison"}, true
 
 	case token.GEQ:
-		if inner, ok := isLenCall(left); ok && isIntLit(right, 1) {
-			return conditionMapping{pick(negated, "Empty", "NotEmpty"), []ast.Expr{inner}, "len >= 1 check"}, true
+		if inner, ok := isLenCall(left); ok && isIntLit(right, 1) && hasLength(pass, inner) {
+			return conditionMapping{target: pick(negated, "Empty", "NotEmpty"), args: []ast.Expr{inner}, desc: "len >= 1 check"}, true
 		}
-		return conditionMapping{pick(negated, "Less", "GreaterOrEqual"), []ast.Expr{left, right}, ">= comparison"}, true
+		if mayBeFloat(pass, left) || mayBeFloat(pass, right) {
+			return conditionMapping{}, false
+		}
+		return conditionMapping{target: pick(negated, "Less", "GreaterOrEqual"), args: []ast.Expr{left, right}, desc: ">= comparison"}, true
 
 	case token.LSS:
-		return conditionMapping{pick(negated, "GreaterOrEqual", "Less"), []ast.Expr{left, right}, "< comparison"}, true
+		if mayBeFloat(pass, left) || mayBeFloat(pass, right) {
+			return conditionMapping{}, false
+		}
+		return conditionMapping{target: pick(negated, "GreaterOrEqual", "Less"), args: []ast.Expr{left, right}, desc: "< comparison"}, true
 
 	case token.LEQ:
-		return conditionMapping{pick(negated, "Greater", "LessOrEqual"), []ast.Expr{left, right}, "<= comparison"}, true
+		if mayBeFloat(pass, left) || mayBeFloat(pass, right) {
+			return conditionMapping{}, false
+		}
+		return conditionMapping{target: pick(negated, "Greater", "LessOrEqual"), args: []ast.Expr{left, right}, desc: "<= comparison"}, true
 	}
 	return conditionMapping{}, false
+}
+
+// mapEquality maps == and != onto the assertion whose verdict is the
+// comparison's on every input. Equal is reflect.DeepEqual, which agrees with
+// == except where its traversal reaches a pointer: == is identity there and
+// DeepEqual structure. The operand types decide:
+//   - two pointers: Same/NotSame, exact;
+//   - identical types that reach no pointer: Equal/NotEqual, exact;
+//   - an any-typed side beside a concrete type that reaches no pointer: the
+//     comparison pins the dynamic type, so Equal/NotEqual over any(...) is
+//     exact (Go converts the concrete side the same way);
+//   - two errors asserted equal: ErrorIs is named without a fix, since
+//     errors.Is also matches wrapped errors;
+//   - anything else — a struct or array holding a pointer, two interfaces
+//     whose dynamic types are unknown — maps to nothing.
+func mapEquality(pass *analysis.Pass, left, right ast.Expr, negated, isNeq bool) (conditionMapping, bool) {
+	l, r := constFirst(pass, left, right)
+	tl, tr := pass.TypesInfo.TypeOf(l), pass.TypesInfo.TypeOf(r)
+	if tl == nil || tr == nil {
+		return conditionMapping{}, false
+	}
+	// The asserted reading is equality for True(a == b) and False(a != b).
+	assertEqual := isNeq == negated
+	desc := pick(isNeq, "!= comparison", "== comparison")
+	equal := func(l, r ast.Expr) (conditionMapping, bool) {
+		return conditionMapping{target: pick(assertEqual, "Equal", "NotEqual"), args: []ast.Expr{l, r}, desc: desc}, true
+	}
+	switch {
+	case isPointerType(tl) && isPointerType(tr):
+		return conditionMapping{target: pick(assertEqual, "Same", "NotSame"), args: []ast.Expr{l, r}, desc: "pointer " + desc}, true
+	case types.Identical(tl, tr) && !reachesPointer(tl):
+		return equal(l, r)
+	case isAnyInterface(tl) && bridgesToAny(tr):
+		return equal(l, convertToAny(pass, r))
+	case isAnyInterface(tr) && bridgesToAny(tl):
+		return equal(convertToAny(pass, l), r)
+	case assertEqual && typeclass.ImplementsError(tl) && typeclass.ImplementsError(tr) && (isInterfaceType(tl) || isInterfaceType(tr)):
+		return conditionMapping{target: "ErrorIs", args: []ast.Expr{l, r}, desc: "error " + desc, noFix: "errors.Is also matches wrapped errors"}, true
+	}
+	return conditionMapping{}, false
+}
+
+// reachesPointer reports whether reflect.DeepEqual's traversal of a value of
+// type t can reach a pointer, where it compares structure and == identity. An
+// interface counts, its dynamic type being unknown, as does a type parameter.
+// chan and unsafe.Pointer do not: DeepEqual compares both with ==.
+func reachesPointer(t types.Type) bool {
+	return reachesPointerSeen(t, map[types.Type]bool{})
+}
+
+func reachesPointerSeen(t types.Type, seen map[types.Type]bool) bool {
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	switch u := types.Unalias(t).Underlying().(type) {
+	case *types.Pointer, *types.Interface, *types.TypeParam, *types.Slice, *types.Map, *types.Signature:
+		return true
+	case *types.Struct:
+		for i := range u.NumFields() {
+			if reachesPointerSeen(u.Field(i).Type(), seen) {
+				return true
+			}
+		}
+	case *types.Array:
+		return reachesPointerSeen(u.Elem(), seen)
+	}
+	return false
+}
+
+// bridgesToAny reports whether a concrete operand beside an any-typed one
+// keeps Equal exact: no interface (the dynamic type would stay unknown) and
+// no pointer within reach.
+func bridgesToAny(t types.Type) bool {
+	return !isInterfaceType(t) && !reachesPointer(t)
+}
+
+func isPointerType(t types.Type) bool {
+	_, ok := typeclass.CoreType(t).(*types.Pointer)
+	return ok
+}
+
+func isInterfaceType(t types.Type) bool {
+	_, ok := typeclass.CoreType(t).(*types.Interface)
+	return ok
 }
 
 // mapNilComparison handles comparisons against nil. handled reports that the
@@ -186,20 +282,20 @@ func mapNilComparison(pass *analysis.Pass, left, right ast.Expr, negated, isNeq 
 	if negated {
 		positive = !positive
 	}
-	switch {
-	case isErrorType(pass, other):
-		return conditionMapping{pick(!positive, "Error", "NoError"), []ast.Expr{other}, "error nil check"}, true, true
-	case isComparableType(pass, other):
-		return conditionMapping{pick(!positive, "NotZero", "Zero"), []ast.Expr{other}, "nil check"}, true, true
-	case isNonComparableNilableType(pass, other):
-		return conditionMapping{pick(!positive, "NotNil", "Nil"), []ast.Expr{other}, "nil check"}, true, true
+	switch nilKindOf(pass, other) {
+	case errorIface:
+		return conditionMapping{target: pick(!positive, "Error", "NoError"), args: []ast.Expr{other}, desc: "error nil check"}, true, true
+	case otherIface, comparableNil:
+		return conditionMapping{target: pick(!positive, "NotZero", "Zero"), args: []ast.Expr{other}, desc: "nil check"}, true, true
+	case uncomparableNil:
+		return conditionMapping{target: pick(!positive, "NotNil", "Nil"), args: []ast.Expr{other}, desc: "nil check"}, true, true
 	}
 	return conditionMapping{}, false, true
 }
 
-func mapLenEqNeq(left, right ast.Expr, negated, isNeq bool) (conditionMapping, bool) {
+func mapLenEqNeq(pass *analysis.Pass, left, right ast.Expr, negated, isNeq bool) (conditionMapping, bool) {
 	inner, _, other, ok := extractLenSide(left, right)
-	if !ok {
+	if !ok || !hasLength(pass, inner) {
 		return conditionMapping{}, false
 	}
 
@@ -209,13 +305,13 @@ func mapLenEqNeq(left, right ast.Expr, negated, isNeq bool) (conditionMapping, b
 		if negated {
 			positive = !positive
 		}
-		return conditionMapping{pick(!positive, "NotEmpty", "Empty"), []ast.Expr{inner}, "len == 0 check"}, true
+		return conditionMapping{target: pick(!positive, "NotEmpty", "Empty"), args: []ast.Expr{inner}, desc: pick(isNeq, "len != 0 check", "len == 0 check")}, true
 	}
 
 	// len(x) == n where n is not 0 — Len fits whenever the asserted reading
 	// is the equality: EQL non-negated, or NEQ negated.
 	if isNeq == negated {
-		return conditionMapping{"Len", []ast.Expr{inner, other}, "len comparison"}, true
+		return conditionMapping{target: "Len", args: []ast.Expr{inner, other}, desc: "len comparison"}, true
 	}
 
 	return conditionMapping{}, false
@@ -240,14 +336,14 @@ func mapEmptyStrEqNeq(pass *analysis.Pass, left, right ast.Expr, negated, isNeq 
 	if negated {
 		positive = !positive
 	}
-	return conditionMapping{pick(!positive, "NotEmpty", "Empty"), []ast.Expr{other}, "empty string check"}, true
+	return conditionMapping{target: pick(!positive, "NotEmpty", "Empty"), args: []ast.Expr{other}, desc: "empty string check"}, true
 }
 
-// unifyEqualOperands vets l and r as Equal/NotEqual operands, which must
-// unify to the single type parameter V — == and reflect.DeepEqual accept
-// mixed static types. An any-typed side bridges the mismatch via
-// conversion; any other mismatch maps to no assertion. Ordered comparisons
-// need no vetting: Go demands identical basic types there.
+// unifyEqualOperands vets the operands of a reflect.DeepEqual call as
+// Equal/NotEqual operands, which must unify to the single type parameter V.
+// An any-typed side bridges the mismatch via conversion; any other mismatch
+// maps to no assertion. Equal is DeepEqual, so no operand type can change
+// the verdict here.
 func unifyEqualOperands(pass *analysis.Pass, l, r ast.Expr) (ast.Expr, ast.Expr, bool) {
 	tl := pass.TypesInfo.TypeOf(l)
 	tr := pass.TypesInfo.TypeOf(r)
@@ -333,27 +429,27 @@ func extractLenSide(left, right ast.Expr) (inner, lenExpr, other ast.Expr, ok bo
 }
 
 func mapBoolCall(pass *analysis.Pass, inner *ast.CallExpr, negated bool) (conditionMapping, bool) {
-	if s, sub, ok := isStringsContains(inner); ok {
-		return conditionMapping{pick(negated, "NotContains", "Contains"), []ast.Expr{s, sub}, "strings.Contains call"}, true
+	if s, sub, ok := isStringsContains(pass, inner); ok {
+		return conditionMapping{target: pick(negated, "NotContains", "Contains"), args: []ast.Expr{s, sub}, desc: "strings.Contains call"}, true
 	}
 
-	if err, target, ok := isErrorsIs(inner); ok {
+	if err, target, ok := isErrorsIs(pass, inner); ok {
 		if isNilIdent(target) {
-			return conditionMapping{pick(negated, "Error", "NoError"), []ast.Expr{err}, "errors.Is nil check"}, true
+			return conditionMapping{target: pick(negated, "Error", "NoError"), args: []ast.Expr{err}, desc: "errors.Is nil check"}, true
 		}
 		if !negated {
-			return conditionMapping{"ErrorIs", []ast.Expr{err, target}, "errors.Is call"}, true
+			return conditionMapping{target: "ErrorIs", args: []ast.Expr{err, target}, desc: "errors.Is call", noFix: "ErrorIs fails a nil target, which errors.Is matches to a nil error"}, true
 		}
 		return conditionMapping{}, false
 	}
 
 	if re, s, ok := isRegexpMatchString(pass, inner); ok && !negated {
-		return conditionMapping{"Regexp", []ast.Expr{re, s}, "MatchString call"}, true
+		return conditionMapping{target: "Regexp", args: []ast.Expr{re, s}, desc: "MatchString call"}, true
 	}
 
-	if a, b, ok := isReflectDeepEqual(inner); ok {
+	if a, b, ok := isReflectDeepEqual(pass, inner); ok {
 		if a, b, ok := unifyEqualOperands(pass, a, b); ok {
-			return conditionMapping{pick(negated, "NotEqual", "Equal"), []ast.Expr{a, b}, "reflect.DeepEqual call"}, true
+			return conditionMapping{target: pick(negated, "NotEqual", "Equal"), args: []ast.Expr{a, b}, desc: "reflect.DeepEqual call"}, true
 		}
 	}
 	return conditionMapping{}, false
@@ -365,6 +461,9 @@ func simplifyEquality(pass *analysis.Pass, call *ast.CallExpr, negated bool) {
 	if len(call.Args) < 3 {
 		return
 	}
+	if hasTypeArgs(call.Fun) {
+		return // the explicit type converts the operands first
+	}
 	tArg := call.Args[0]
 	expected := call.Args[1]
 	actual := call.Args[2]
@@ -372,7 +471,7 @@ func simplifyEquality(pass *analysis.Pass, call *ast.CallExpr, negated bool) {
 	source := pick(negated, "NotEqual", "Equal")
 
 	// Bool literals: Equal(t, true, x) / Equal(t, x, true)
-	if v, expr, ok := extractBoolLiteral(expected, actual); ok {
+	if v, expr, ok := extractBoolLiteral(expected, actual); ok && isBoolType(pass, expr) {
 		positive := v != negated // true+Equal or false+NotEqual → True; otherwise False
 		emitSimplify(pass, call, source, pick(!positive, "False", "True"), []ast.Expr{tArg, expr}, msgArgs, "bool literal comparison")
 		return
@@ -396,12 +495,12 @@ func simplifyEquality(pass *analysis.Pass, call *ast.CallExpr, negated bool) {
 		if isNilIdent(expected) {
 			other = actual
 		}
-		switch {
-		case isErrorType(pass, other):
+		switch nilKindOf(pass, other) {
+		case errorIface:
 			emitSimplify(pass, call, source, pick(negated, "Error", "NoError"), []ast.Expr{tArg, other}, msgArgs, "nil error comparison")
-		case isComparableType(pass, other):
+		case otherIface, comparableNil:
 			emitSimplify(pass, call, source, pick(negated, "NotZero", "Zero"), []ast.Expr{tArg, other}, msgArgs, "nil comparison")
-		case isNonComparableNilableType(pass, other):
+		case uncomparableNil:
 			emitSimplify(pass, call, source, pick(negated, "NotNil", "Nil"), []ast.Expr{tArg, other}, msgArgs, "nil comparison")
 		}
 		return
@@ -409,7 +508,7 @@ func simplifyEquality(pass *analysis.Pass, call *ast.CallExpr, negated bool) {
 
 	// Len calls: Equal(t, len(x), n) / Equal(t, n, len(x))
 	inner, _, other, ok := extractLenSide(expected, actual)
-	if !ok {
+	if !ok || !hasLength(pass, inner) {
 		return
 	}
 	if isIntLit(other, 0) {
@@ -427,7 +526,7 @@ func simplifyLen(pass *analysis.Pass, call *ast.CallExpr) {
 	if len(call.Args) < 3 {
 		return
 	}
-	if isIntLit(call.Args[2], 0) && !isNilIdent(call.Args[1]) {
+	if isIntLit(call.Args[2], 0) && hasLength(pass, call.Args[1]) {
 		emitSimplify(pass, call, "Len", "Empty", []ast.Expr{call.Args[0], call.Args[1]}, call.Args[3:], "zero length check")
 	}
 }
@@ -439,7 +538,7 @@ func simplifyComparisonLen(pass *analysis.Pass, call *ast.CallExpr, source strin
 		return
 	}
 	inner, ok := isLenCall(call.Args[1])
-	if !ok {
+	if !ok || !hasLength(pass, inner) {
 		return
 	}
 	if isIntLit(call.Args[2], threshold) {
@@ -457,7 +556,7 @@ func simplifyZeroNotZero(pass *analysis.Pass, call *ast.CallExpr, isNotZero bool
 	if len(call.Args) < 2 {
 		return
 	}
-	if !isErrorType(pass, call.Args[1]) {
+	if nilKindOf(pass, call.Args[1]) != errorIface {
 		return
 	}
 	source := pick(isNotZero, "NotZero", "Zero")
@@ -473,6 +572,9 @@ func simplifyContainsErrMsg(pass *analysis.Pass, call *ast.CallExpr) {
 	}
 	recv, ok := isErrorMethodCall(call.Args[1])
 	if !ok {
+		return
+	}
+	if t := pass.TypesInfo.TypeOf(recv); t == nil || !typeclass.ImplementsError(t) {
 		return
 	}
 	emitSimplify(pass, call, "Contains", "ErrorContains", []ast.Expr{call.Args[0], recv, call.Args[2]}, call.Args[3:], "err.Error() contains check")
@@ -494,17 +596,20 @@ func guardNilNotNil(pass *analysis.Pass, call *ast.CallExpr, isNot bool) {
 		return
 	}
 
-	switch {
-	case isErrorType(pass, arg):
-		target := pick(isNot, "Error", "NoError")
-		emitSimplify(pass, call, source, target, []ast.Expr{tArg, arg}, msgArgs, "error nil check")
-	case isConcreteComparableNilableType(pass, arg):
+	switch nilKindOf(pass, arg) {
+	case comparableNil:
 		target := pick(isNot, "NotZero", "Zero")
 		emitSimplify(pass, call, source, target, []ast.Expr{tArg, arg}, msgArgs, "nil check")
-	case isNonComparableNilableType(pass, arg):
+	case errorIface:
+		report(pass, AssertionSimplify, call, "use %s instead of %s for error nil check — %s looks through the error to a nil pointer it holds",
+			pick(isNot, "Error", "NoError"), source, source)
+	case otherIface:
+		report(pass, AssertionSimplify, call, "use %s instead of %s for nil check — %s looks through the interface to a nil pointer it holds",
+			pick(isNot, "NotZero", "Zero"), source, source)
+	case uncomparableNil, unknownNil:
 		// OK — this is the intended use of Nil/NotNil
 	default:
-		report(pass, AssertionTypeGuard, call.Pos(),
+		report(pass, AssertionTypeGuard, call,
 			"type %s is not nilable; for zero-value checks, use %s",
 			t, pick(isNot, "NotZero", "Zero"))
 	}
@@ -524,18 +629,18 @@ func guardEmptyNotEmpty(pass *analysis.Pass, call *ast.CallExpr, isNot bool) {
 		return
 	}
 
-	switch {
-	case isErrorType(pass, arg):
-		tArg := call.Args[0]
-		msgArgs := call.Args[2:]
-		target := pick(isNot, "Error", "NoError")
-		emitSimplify(pass, call, source, target, []ast.Expr{tArg, arg}, msgArgs, "error empty check")
-	case isEmptyableType(pass, arg):
+	switch kind := nilKindOf(pass, arg); {
+	case kind == errorIface:
+		report(pass, AssertionSimplify, call, "use %s instead of %s for error empty check — %s looks through the error to the value it holds",
+			pick(isNot, "Error", "NoError"), source, source)
+	case hasLength(pass, arg):
 		// OK
-	case isPointerType(pass, arg):
+	case isPointerType(t):
 		// OK — isEmpty recursively dereferences pointers
+	case kind == otherIface, kind == unknownNil:
+		// OK — the value it holds decides
 	default:
-		report(pass, AssertionTypeGuard, call.Pos(),
+		report(pass, AssertionTypeGuard, call,
 			"type %s cannot be empty; for nil checks, use %s; for zero-value checks, use %s",
 			t, pick(isNot, "NotNil", "Nil"), pick(isNot, "NotZero", "Zero"))
 	}
@@ -550,10 +655,8 @@ func guardErrorIs(pass *analysis.Pass, call *ast.CallExpr) {
 	if !isNilIdent(call.Args[2]) {
 		return
 	}
-	tArg := call.Args[0]
-	err := call.Args[1]
-	msgArgs := call.Args[3:]
-	emitSimplify(pass, call, "ErrorIs", "NoError", []ast.Expr{tArg, err}, msgArgs, "nil target")
+	// No fix: the guard fails ErrorIs on every input, NoError passes some.
+	report(pass, AssertionSimplify, call, "use NoError instead of ErrorIs for nil target — ErrorIs fails a nil target")
 }
 
 // --- ErrorContains type guard ---
@@ -565,28 +668,48 @@ func guardErrorContains(pass *analysis.Pass, call *ast.CallExpr) {
 	if !isEmptyStringLit(call.Args[2]) {
 		return
 	}
-	tArg := call.Args[0]
-	err := call.Args[1]
-	msgArgs := call.Args[3:]
-	emitSimplify(pass, call, "ErrorContains", "Error", []ast.Expr{tArg, err}, msgArgs, "empty contains string")
+	// No fix: the guard fails ErrorContains on every input, Error passes some.
+	report(pass, AssertionSimplify, call, "use Error instead of ErrorContains for empty contains string — ErrorContains fails an empty string")
 }
 
 // --- reporting ---
 
 func emitSimplify(pass *analysis.Pass, call *ast.CallExpr, from, to string, newArgs, msgArgs []ast.Expr, desc string) {
 	qual := assertionQualifier(call.Fun)
-	newText := renderAssertion(pass.Fset, qual, to, newArgs, msgArgs)
+	msg := fmt.Sprintf("use %s instead of %s for %s", to, from, desc)
+	src, ok := sourceAt(pass, call.Pos())
+	if !ok {
+		reportWithFix(pass, AssertionSimplify, call, simplifyFix(qual, to, call, renderAssertion(pass.Fset, qual, to, newArgs, msgArgs)), "%s", msg)
+		return
+	}
+	kept := append(append([]ast.Expr{}, newArgs...), msgArgs...)
+	parts := make([]string, len(kept))
+	for i, arg := range kept {
+		parts[i] = src.text(pass.Fset, arg)
+	}
+	newText := qual + to + "(" + strings.Join(parts, ", ") + ")"
+	stray := src.strayComments(call.Pos(), call.End(), kept)
+	if len(stray) > 0 {
+		indent, ok := src.lineIndent(call.Pos())
+		if !ok {
+			// Nowhere to keep them: no fix rather than lose them.
+			report(pass, AssertionSimplify, call, "%s", msg)
+			return
+		}
+		newText = strings.Join(stray, "\n"+indent) + "\n" + indent + newText
+	}
+	reportWithFix(pass, AssertionSimplify, call, simplifyFix(qual, to, call, newText), "%s", msg)
+}
 
-	reportWithFix(pass, AssertionSimplify, call.Pos(),
-		[]analysis.SuggestedFix{{
-			Message: fmt.Sprintf("use %s%s", qual, to),
-			TextEdits: []analysis.TextEdit{{
-				Pos:     call.Pos(),
-				End:     call.End(),
-				NewText: []byte(newText),
-			}},
+func simplifyFix(qual, to string, call *ast.CallExpr, newText string) []analysis.SuggestedFix {
+	return []analysis.SuggestedFix{{
+		Message: fmt.Sprintf("use %s%s", qual, to),
+		TextEdits: []analysis.TextEdit{{
+			Pos:     call.Pos(),
+			End:     call.End(),
+			NewText: []byte(newText),
 		}},
-		"use %s instead of %s for %s", to, from, desc)
+	}}
 }
 
 func renderAssertion(fset *token.FileSet, qual, target string, args, msgArgs []ast.Expr) string {
@@ -598,6 +721,80 @@ func renderAssertion(fset *token.FileSet, qual, target string, args, msgArgs []a
 		parts = append(parts, renderExpr(fset, arg))
 	}
 	return qual + target + "(" + strings.Join(parts, ", ") + ")"
+}
+
+// fileSource is the text of the file a fix edits, so rewritten code can be
+// copied with the comments inside it.
+type fileSource struct {
+	tf   *token.File
+	src  []byte
+	file *ast.File
+}
+
+func sourceAt(pass *analysis.Pass, pos token.Pos) (*fileSource, bool) {
+	tf := pass.Fset.File(pos)
+	file := fileContaining(pass, pos)
+	if tf == nil || file == nil {
+		return nil, false
+	}
+	src, err := passSource(pass, tf.Name())
+	if err != nil || tf.Size() != len(src) {
+		return nil, false
+	}
+	return &fileSource{tf: tf, src: src, file: file}, true
+}
+
+// text is e as written, or rendered when the fix built it.
+func (fs *fileSource) text(fset *token.FileSet, e ast.Expr) string {
+	if e.Pos().IsValid() && fset.File(e.Pos()) == fs.tf {
+		return string(fs.src[fs.tf.Offset(e.Pos()):fs.tf.Offset(e.End())])
+	}
+	if c, ok := e.(*ast.CallExpr); ok {
+		args := make([]string, len(c.Args))
+		for i, a := range c.Args {
+			args[i] = fs.text(fset, a)
+		}
+		return renderExpr(fset, c.Fun) + "(" + strings.Join(args, ", ") + ")"
+	}
+	return renderExpr(fset, e)
+}
+
+// strayComments are the comments within [start, end) that no kept
+// expression carries.
+func (fs *fileSource) strayComments(start, end token.Pos, kept []ast.Expr) []string {
+	var out []string
+	for _, cg := range fs.file.Comments {
+		for _, c := range cg.List {
+			if c.Pos() < start || c.End() > end || insideAny(c, kept) {
+				continue
+			}
+			out = append(out, c.Text)
+		}
+	}
+	return out
+}
+
+func insideAny(c *ast.Comment, kept []ast.Expr) bool {
+	for _, e := range kept {
+		if e.Pos().IsValid() && c.Pos() >= e.Pos() && c.End() <= e.End() {
+			return true
+		}
+	}
+	return false
+}
+
+// lineIndent is the whitespace before pos on its line; ok is false when
+// code precedes pos there.
+func (fs *fileSource) lineIndent(pos token.Pos) (string, bool) {
+	off := fs.tf.Offset(pos)
+	start := off
+	for start > 0 && (fs.src[start-1] == ' ' || fs.src[start-1] == '\t') {
+		start--
+	}
+	if start > 0 && fs.src[start-1] != '\n' {
+		return "", false
+	}
+	return string(fs.src[start:off]), true
 }
 
 // --- expression helpers ---
@@ -656,36 +853,44 @@ func isLenCall(expr ast.Expr) (inner ast.Expr, ok bool) {
 	return call.Args[0], true
 }
 
-func isStringsContains(expr ast.Expr) (s, sub ast.Expr, ok bool) {
+// pkgCall returns the args of a call to the function name of the package
+// at path, under whatever name the file imports it, when it passes n.
+func pkgCall(pass *analysis.Pass, expr ast.Expr, path, name string, n int) ([]ast.Expr, bool) {
 	call, ok := expr.(*ast.CallExpr)
-	if !ok || len(call.Args) != 2 {
-		return nil, nil, false
+	if !ok || len(call.Args) != n {
+		return nil, false
 	}
 	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "Contains" {
-		return nil, nil, false
+	if !ok || sel.Sel.Name != name {
+		return nil, false
 	}
-	id, ok := sel.X.(*ast.Ident)
-	if !ok || id.Name != "strings" {
-		return nil, nil, false
-	}
-	return call.Args[0], call.Args[1], true
+	return call.Args, isPkgRef(pass, sel.X, path)
 }
 
-func isErrorsIs(expr ast.Expr) (err, target ast.Expr, ok bool) {
-	call, ok := expr.(*ast.CallExpr)
-	if !ok || len(call.Args) != 2 {
+// isPkgRef reports whether expr names the imported package at path.
+func isPkgRef(pass *analysis.Pass, expr ast.Expr, path string) bool {
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	pkg, ok := pass.TypesInfo.Uses[id].(*types.PkgName)
+	return ok && pkg.Imported().Path() == path
+}
+
+func isStringsContains(pass *analysis.Pass, expr ast.Expr) (s, sub ast.Expr, ok bool) {
+	args, ok := pkgCall(pass, expr, "strings", "Contains", 2)
+	if !ok {
 		return nil, nil, false
 	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "Is" {
+	return args[0], args[1], true
+}
+
+func isErrorsIs(pass *analysis.Pass, expr ast.Expr) (err, target ast.Expr, ok bool) {
+	args, ok := pkgCall(pass, expr, "errors", "Is", 2)
+	if !ok {
 		return nil, nil, false
 	}
-	id, ok := sel.X.(*ast.Ident)
-	if !ok || id.Name != "errors" {
-		return nil, nil, false
-	}
-	return call.Args[0], call.Args[1], true
+	return args[0], args[1], true
 }
 
 func isRegexpMatchString(pass *analysis.Pass, expr ast.Expr) (re, s ast.Expr, ok bool) {
@@ -703,20 +908,12 @@ func isRegexpMatchString(pass *analysis.Pass, expr ast.Expr) (re, s ast.Expr, ok
 	return sel.X, call.Args[0], true
 }
 
-func isReflectDeepEqual(expr ast.Expr) (a, b ast.Expr, ok bool) {
-	call, ok := expr.(*ast.CallExpr)
-	if !ok || len(call.Args) != 2 {
+func isReflectDeepEqual(pass *analysis.Pass, expr ast.Expr) (a, b ast.Expr, ok bool) {
+	args, ok := pkgCall(pass, expr, "reflect", "DeepEqual", 2)
+	if !ok {
 		return nil, nil, false
 	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "DeepEqual" {
-		return nil, nil, false
-	}
-	id, ok := sel.X.(*ast.Ident)
-	if !ok || id.Name != "reflect" {
-		return nil, nil, false
-	}
-	return call.Args[0], call.Args[1], true
+	return args[0], args[1], true
 }
 
 func isErrorMethodCall(expr ast.Expr) (recv ast.Expr, ok bool) {
@@ -731,52 +928,27 @@ func isErrorMethodCall(expr ast.Expr) (recv ast.Expr, ok bool) {
 	return sel.X, true
 }
 
-func isEmptyableType(pass *analysis.Pass, expr ast.Expr) bool {
+// hasLength reports whether expr's core type is one len reads and Len and
+// Empty read alike: a string, slice, map, channel or array. len of a pointer
+// to an array is the array's length even when the pointer is nil.
+func hasLength(pass *analysis.Pass, expr ast.Expr) bool {
 	t := pass.TypesInfo.TypeOf(expr)
 	if t == nil {
 		return false
 	}
-	switch u := t.Underlying().(type) {
+	switch u := typeclass.CoreType(t).(type) {
 	case *types.Slice, *types.Map, *types.Chan, *types.Array:
 		return true
 	case *types.Basic:
-		return u.Kind() == types.String
+		return u.Info()&types.IsString != 0
 	}
 	return false
 }
 
-func isComparableType(pass *analysis.Pass, expr ast.Expr) bool {
-	t := pass.TypesInfo.TypeOf(expr)
-	if t == nil || isUntypedNil(t) {
-		return false
-	}
-	return types.Comparable(t)
-}
-
-func isNonComparableNilableType(pass *analysis.Pass, expr ast.Expr) bool {
-	t := pass.TypesInfo.TypeOf(expr)
-	if t == nil || isUntypedNil(t) {
-		return false
-	}
-	switch t.Underlying().(type) {
-	case *types.Slice, *types.Map, *types.Signature:
-		return true
-	}
-	return false
-}
-
-func isConcreteComparableNilableType(pass *analysis.Pass, expr ast.Expr) bool {
-	t := pass.TypesInfo.TypeOf(expr)
-	if t == nil || isUntypedNil(t) {
-		return false
-	}
-	switch t.Underlying().(type) {
-	case *types.Pointer, *types.Chan:
-		return true
-	case *types.Interface:
-		return true
-	}
-	return false
+// isBoolType reports whether expr is a bool, the one type True and False take.
+func isBoolType(pass *analysis.Pass, expr ast.Expr) bool {
+	b, ok := types.Unalias(pass.TypesInfo.TypeOf(expr)).(*types.Basic)
+	return ok && (b.Kind() == types.Bool || b.Kind() == types.UntypedBool)
 }
 
 func isStringType(pass *analysis.Pass, expr ast.Expr) bool {
@@ -786,24 +958,6 @@ func isStringType(pass *analysis.Pass, expr ast.Expr) bool {
 	}
 	b, ok := t.Underlying().(*types.Basic)
 	return ok && b.Info()&types.IsString != 0
-}
-
-func isPointerType(pass *analysis.Pass, expr ast.Expr) bool {
-	t := pass.TypesInfo.TypeOf(expr)
-	if t == nil {
-		return false
-	}
-	_, ok := t.Underlying().(*types.Pointer)
-	return ok
-}
-
-func isErrorType(pass *analysis.Pass, expr ast.Expr) bool {
-	t := pass.TypesInfo.TypeOf(expr)
-	if t == nil || isUntypedNil(t) {
-		return false
-	}
-	errorType := types.Universe.Lookup("error").Type()
-	return types.AssignableTo(t, errorType)
 }
 
 func isUntypedNil(t types.Type) bool {

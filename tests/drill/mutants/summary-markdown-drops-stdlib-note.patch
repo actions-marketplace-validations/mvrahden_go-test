@@ -1,0 +1,13 @@
+Expect: ^FAIL .*conformance/cli CLISummary / TheStdlibNote / when gotest summary writes Markdown for a package that holds a suite and a stdlib test / the note of the stdlib tests not run follows the headline \(
+Clause: when gotest summary writes Markdown for a package that holds a suite and a stdlib test → the note of the stdlib tests not run follows the headline
+--- a/cmd/gotest/summary.go
++++ b/cmd/gotest/summary.go
+@@ -174,7 +174,7 @@
+ 
+ func summaryNotes(byPkg map[string]int) []string {
+ 	if note := stdlibNote(byPkg); note != "" {
+-		return []string{note}
++		return nil
+ 	}
+ 	return nil
+ }

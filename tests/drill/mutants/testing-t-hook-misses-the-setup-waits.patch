@@ -1,0 +1,14 @@
+Expect: setupwaits: no SetupTimeout verdict names the wait a \*testing.T BeforeAll started
+Judge: ./tests/canary CanaryTestSuite/TestATestingTHooksWaitIsHeldToTheSetupTimeout
+Clause: when a goroutine BeforeAll started runs past the suite's declared SetupTimeout after AfterAll → fails the suite with a verdict naming the wait and its SetupTimeout
+--- a/pkg/gotest/utils.go
++++ b/pkg/gotest/utils.go
+@@ -196,7 +196,7 @@
+ 		returned = true
+ 	}()
+
+-	set := setupwaits.Of(t.Context(), t.testingTB())
++	set := setupwaits.Of(t.Context(), nil)
+ 	tb := t.testingTB()
+ 	if set != nil {
+ 		tb = set.TB // the suite's: a subtest of BeforeAll ends before the wait

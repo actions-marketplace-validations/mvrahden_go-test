@@ -1,0 +1,13 @@
+Expect: ^FAIL .*conformance/spec .* / when the terminal spec of a run with failures / every package and suite line carries its counts \(
+Clause: when the terminal spec of a run with failures → every package and suite line carries its counts
+--- a/internal/gotestspec/terminal.go
++++ b/internal/gotestspec/terminal.go
+@@ -414,7 +414,7 @@
+ 		row.tail = append(row.tail, tailPart{" " + icon, clr})
+ 	}
+ 	if n.Kind == KindSuite {
+-		if counts := countsPhrase(nodeStats(n)); counts != "" {
++		if counts := countsPhrase(nodeStats(n)); counts == "" {
+ 			row.tail = append(row.tail, tailPart{" — " + counts, ""})
+ 		}
+ 		row.tail = append(row.tail, duration()...)

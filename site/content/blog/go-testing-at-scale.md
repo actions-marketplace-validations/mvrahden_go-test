@@ -1,10 +1,14 @@
 ---
-title: "Why Your Go Tests Are Slow (and What to Do About It)"
+title: "Where does your Go suite spend its time?"
 date: 2026-07-11
-description: "Most slow Go test suites aren't slow because of slow tests. Sequential execution, redundant setup, and shared state are what prevent parallelism."
+lastmod: 2026-09-20
+description: "Your Go tests finish quickly on their own. Why does the suite take 90 seconds? Count service starts, waits and tests that have to run in order."
+desk: "Guides"
+topic: "Setup and isolation"
+floor: 5
+short: "Find out where a slow suite spends its time."
 tags: ["Performance"]
 keywords: ["why are my go tests slow", "speed up go tests", "go test parallelism", "go test t.parallel", "go test slow"]
-cta_text: "Run your slowest suites as parallel processes."
 faq:
   - q: "Why are my Go tests slow even though each test is fast?"
     a: "Usually it is structure, not the tests. Every test in a package runs in one process, sequentially by default, so the longest single-package run sets your ceiling no matter how many CPU cores you have."
@@ -19,7 +23,7 @@ aliases: ["/blog/go-testing-at-scale.html"]
 
 `go test ./...` takes 90 seconds. You've profiled the hot tests and they're fast. The database setup is cached. The assertions are trivial. So where does the time go?
 
-Usually the answer isn't slow tests. It's slow structure: the way tests are organized determines how much work runs sequentially, how much setup gets repeated, and how much parallelism the runtime can actually use. This post looks at the three structural patterns that make Go test suites slow, and what to do about each one. The payoff is real: the benchmark later in the post takes the same example suite from 6 seconds to 0.5 seconds through structural changes alone, without touching a single test.
+Count how often each suite starts a service, how long methods wait on I/O and which tests must run in order. Those observations tell you where parallelism can help.
 
 ## How `go test` parallelism actually works
 
@@ -233,7 +237,9 @@ type UserServiceCtx struct {
 }
 
 func (s *UserServiceTestSuite) SuiteConfig() gotest.SuiteConfig {
-    return gotest.SuiteConfig{Parallel: true}
+    cfg := gotest.DefaultSuiteConfig()
+    cfg.Parallel = true
+    return cfg
 }
 
 func (s *UserServiceTestSuite) BeforeEach(t *gotest.T) *UserServiceCtx {
@@ -291,9 +297,9 @@ Fixture hooks receive a `context.Context` and return an `error` — unlike suite
 
 For cross-package sharing, a `SharedFixture` runs in its own setup process. Its state is serialized to JSON and deserialized in each suite process via `Hydrate()`. A Postgres container starts once, and every suite across every package connects to it. [More on fixture patterns]({{< ref "/blog/test-fixtures-in-go" >}}), and [Sharing Test Fixtures Across Go Packages]({{< ref "/blog/shared-fixtures" >}}) for the deep treatment of cross-package sharing.
 
-## Benchmark: 6 seconds to 0.5 seconds
+## Estimating the effect of concurrency
 
-The three-suite example from earlier, on an 8-core machine:
+This is a calculation. Assume every test spends exactly 100 ms waiting on independent I/O and ignore startup time.
 
 {{< terminal title="comparison" >}}
 <span class="t-dim">sequential (single process):</span>
@@ -306,9 +312,11 @@ The three-suite example from earlier, on an 8-core machine:
   max(20/4 × 100ms, ...) ≈ <span class="t-pass">0.5s</span>
 {{< /terminal >}}
 
-The improvement from 6 seconds to 0.5 seconds comes entirely from structural changes: process isolation between suites and goroutine parallelism within them. No test logic was changed. No assertion was added or removed. The test code is identical; only the execution model is different.
+Measure both configurations on your own workload. Include process startup and fixture setup, and check whether concurrent clients compete for a connection pool.
 
-These are simplified numbers. Real workloads have uneven test durations, fixture setup costs, and I/O contention. But the pattern holds: structural parallelism is multiplicative. `t.Parallel()` on individual tests is additive.
+## Measuring one function, not the suite
+
+Everything above is about the wall-clock cost of running your tests. The other performance question — whether the code under test got slower — is a different tool: benchmarks as suite methods, a saved baseline, and a gate that fails a pull request when a regression is statistically real. [Failing a Pull Request on a Go Benchmark Regression]({{< ref "/blog/benchmark-regression-gate" >}}) covers it.
 
 ## Where to start
 

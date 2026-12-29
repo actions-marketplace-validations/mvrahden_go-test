@@ -1,0 +1,13 @@
+Expect: ^FAIL .*conformance/fuzz .* / no seed replays and its shared fixture never starts, as the suite has no such function \(
+Clause: when -run names only the Test function of a suite with no test method → no seed replays and its shared fixture never starts, as the suite has no such function
+--- a/internal/gotestrunner/suiterun.go
++++ b/internal/gotestrunner/suiterun.go
+@@ -433,7 +433,7 @@
+ // function unless it has none, and its generated fuzz wrappers, the names -v
+ // prints for seed replays.
+ func suiteFuncs(suiteName string, testless bool, fuzzFuncs []string) []string {
+-	if testless {
++	if false {
+ 		return fuzzFuncs
+ 	}
+ 	return append([]string{"Test" + suiteName}, fuzzFuncs...)

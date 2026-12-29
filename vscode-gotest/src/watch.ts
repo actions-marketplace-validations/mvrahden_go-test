@@ -1,20 +1,22 @@
 import * as vscode from "vscode";
+import { sessions } from "./sessions.js";
 import type { ChildProcess } from "node:child_process";
 import type { GoTestController } from "./testController.js";
 import type { DiscoveryCache } from "./discovery.js";
-import { parseTestEvents, type TestEvent } from "./outputParser.js";
+import { parseTestEvents } from "./outputParser.js";
 import {
   buildCliCommand,
   clearBinaryCache,
   formatCliCommand,
+  offerCliUpgrade,
   type CliCommand,
 } from "./cli.js";
 import {
-  resolveTestItem,
-  applyResults,
-  killProcessTree,
+  markFailedRun,
   resolveAncestorItems,
   skipUnresolved,
+  OnceLog,
+  StreamApplier,
 } from "./runnerUtils.js";
 import { ManagedChild } from "./managedChild.js";
 import type { RunRegistry } from "./runRegistry.js";
@@ -47,6 +49,7 @@ class WatchProcess implements vscode.Disposable {
     private readonly outputChannel: vscode.LogOutputChannel,
     private readonly onCycleStart: () => void,
     private readonly onEvents: (jsonLines: string) => void,
+    private readonly onCycleEnd: (exitCode: number, ended?: string) => void,
     private readonly onError: (msg: string) => void,
     private readonly onExit: () => void,
   ) {
@@ -64,6 +67,7 @@ class WatchProcess implements vscode.Disposable {
     this.managed = new ManagedChild(this.cmd.bin, this.cmd.args, {
       cwd: this.cwd,
       kind: "watch",
+      control: true,
     });
     this.child = this.managed.child;
     this.buffer = "";
@@ -78,8 +82,18 @@ class WatchProcess implements vscode.Disposable {
       this.outputChannel.warn(`[watch] stderr: ${chunk.trimEnd()}`);
     });
 
-    this.child.on("close", () => {
+    this.child.on("close", (code: number | null, signal: string | null) => {
       if (!this.disposed) {
+        // A process that dies during a cycle ends it as a failed one, said
+        // with the code or signal it ended by; with no cycle open this is a
+        // no-op.
+        const ended =
+          code === null
+            ? `the watch process was ended by ${signal ?? "a signal"} during the cycle`
+            : code === 0
+              ? "the watch process exited with exit code 0 during the cycle"
+              : undefined;
+        this.onCycleEnd(code ?? 1, ended);
         this.maybeRestart();
       }
     });
@@ -122,6 +136,17 @@ class WatchProcess implements vscode.Disposable {
 
         if (event.Action === "watch-error") {
           this.onError(event.Output ?? "Unknown watch error");
+          continue;
+        }
+
+        // The cycle's verdict is complete: hand on what it streamed, then
+        // close it, rather than waiting for the next save to start one.
+        if (event.Action === "watch-end") {
+          if (this.cycleBuffer) {
+            this.onEvents(this.cycleBuffer);
+            this.cycleBuffer = "";
+          }
+          this.onCycleEnd(typeof event.Exit === "number" ? event.Exit : 0);
           continue;
         }
 
@@ -194,10 +219,11 @@ class WatchProcess implements vscode.Disposable {
   }
 
   // forceKill=false is for shutdown. VS Code's deactivate window is seconds,
-  // so any SIGKILL timer long enough to respect a fixture teardown would never
+  // so any kill timer long enough to respect a fixture teardown would never
   // fire, and any timer short enough to fire would cut that teardown off. The
-  // child is in its own process group with the CLI's own force-kill backstop,
-  // so SIGTERM alone is both the most and the least we can honestly do.
+  // CLI has its own force-kill backstop, so a stop alone is both the most and
+  // the least we can honestly do; the extension host's exit closing the CLI's
+  // stdin is a stop too.
   dispose(forceKill = true): void {
     this.disposed = true;
 
@@ -206,15 +232,11 @@ class WatchProcess implements vscode.Disposable {
     this.managed = undefined;
     this.child = undefined;
 
-    this.outputChannel.info(`[watch] sending SIGTERM (pid ${managed.pid})`);
+    this.outputChannel.info(`[watch] stopping (pid ${managed.pid})`);
 
     if (!forceKill) {
-      // Shutdown. VS Code's deactivate window is seconds, so any SIGKILL timer
-      // long enough to respect a fixture teardown would never fire, and any
-      // timer short enough to fire would cut that teardown off. The child has
-      // its own process group and the CLI's force-kill backstop, so SIGTERM
-      // alone is both the most and the least we can honestly do.
-      killProcessTree(managed.child, "SIGTERM");
+      // Shutdown: the stop alone, as above.
+      managed.requestStop();
       managed.dispose();
       return;
     }
@@ -225,14 +247,85 @@ class WatchProcess implements vscode.Disposable {
 }
 
 /**
+ * One watch cycle: the TestRun it drives and the stream it produced. The
+ * cycle's events arrive in whatever pieces the pipe delivers, so output and
+ * build diagnostics are kept for the whole cycle, not per piece.
+ */
+export class WatchCycle {
+  private stream = "";
+  private readonly applier: StreamApplier;
+
+  constructor(
+    readonly run: vscode.TestRun,
+    private readonly controller: GoTestController,
+    cache: DiscoveryCache,
+    cwd: string,
+    private readonly log?: (message: string) => void,
+  ) {
+    this.applier = new StreamApplier(
+      controller,
+      run,
+      (importPath) => cache.resolveImportPath(importPath),
+      cwd,
+      new OnceLog(log),
+    );
+  }
+
+  apply(jsonLines: string): void {
+    this.stream += jsonLines;
+    this.applier.apply(parseTestEvents(jsonLines));
+    resolveAncestorItems(this.run, this.controller);
+  }
+
+  // end closes the run and returns the cycle's stream. ended says how a
+  // process that died during the cycle ended, when its exit code does not.
+  end(exitCode?: number, ended?: string): string {
+    this.controller.testController.items.forEach((root) => {
+      skipUnresolved(this.run, root, this.controller);
+    });
+    const failed =
+      exitCode !== undefined && (exitCode !== 0 || ended !== undefined);
+    const how = ended ?? `exit code ${exitCode}`;
+    if (exitCode !== undefined && failed) {
+      const items = [...this.applier.reported]
+        .map((p) => this.controller.findItem(p))
+        .filter((i): i is vscode.TestItem => i !== undefined);
+      const marked = markFailedRun(
+        this.run,
+        items,
+        {
+          exitCode,
+          cancelled: false,
+          failed: this.applier.failed,
+          reason: this.applier.runLevel.join("\n"),
+          ended,
+        },
+        this.controller,
+      );
+      if (!marked && !this.applier.failed) {
+        this.log?.(`[watch] cycle failed with ${how} and reported no package`);
+      }
+    }
+    resolveAncestorItems(this.run, this.controller);
+    if (failed) {
+      this.run.appendOutput(`\r\n[watch] cycle ended with ${how}\r\n`);
+    }
+    this.run.end();
+    return this.stream;
+  }
+}
+
+/**
  * Manages the lifecycle of watch processes.
  * Spawns `gotest watch -json <scope>` processes, parses streaming JSON events,
  * and updates Test Explorer results in real-time.
  */
 export class WatchManager implements vscode.Disposable {
   private watchers = new Map<string, WatchProcess>();
-  private activeRuns = new Map<string, vscode.TestRun>();
+  private activeCycles = new Map<string, WatchCycle>();
   private watchRecordIds = new Map<string, string>();
+  // Each watcher's row in the Sessions view.
+  private watchSessions = new Map<string, vscode.Disposable>();
   private readonly statusBar: vscode.StatusBarItem;
 
   constructor(
@@ -261,9 +354,27 @@ export class WatchManager implements vscode.Disposable {
 
     const buildCmd = () =>
       buildCliCommand(["watch", "--", "-json", pkgScope], cwd);
-    const cmd = await buildCmd();
+    let cmd: CliCommand;
+    try {
+      cmd = await buildCmd();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.outputChannel.error(`[watch] ${message}`);
+      if (!offerCliUpgrade(err)) {
+        vscode.window.showErrorMessage(`gotest watch: ${message}`);
+      }
+      return;
+    }
 
-    let cycleJsonAccumulator = "";
+    // finishCycle ends the open cycle, if any, and hands its stream on.
+    const finishCycle = (exitCode?: number, ended?: string) => {
+      const cycle = this.activeCycles.get(pkgScope);
+      if (!cycle) return;
+      this.activeCycles.delete(pkgScope);
+      const stream = cycle.end(exitCode, ended);
+      this.controller.saveResults();
+      if (stream) this.onCycleComplete(stream, pkgScope, cwd);
+    };
 
     const watcher = new WatchProcess(
       pkgScope,
@@ -273,37 +384,25 @@ export class WatchManager implements vscode.Disposable {
       this.outputChannel,
       // onCycleStart
       () => {
-        // End previous TestRun if any
-        const existingRun = this.activeRuns.get(pkgScope);
-        if (existingRun) {
-          this.controller.testController.items.forEach((root) => {
-            skipUnresolved(existingRun, root, this.controller);
-          });
-          resolveAncestorItems(existingRun, this.controller);
-          existingRun.end();
-        }
-
-        if (cycleJsonAccumulator) {
-          this.onCycleComplete(cycleJsonAccumulator, pkgScope, cwd);
-        }
-        this.controller.saveResults();
-        cycleJsonAccumulator = "";
-
-        // Create new TestRun
+        // A CLI without watch-end closes a cycle only by starting the next.
+        finishCycle();
         const run = this.controller.createTestRun(
           new vscode.TestRunRequest(),
           `Watch: ${pkgScope}`,
         );
-        this.activeRuns.set(pkgScope, run);
+        this.activeCycles.set(
+          pkgScope,
+          new WatchCycle(run, this.controller, this.cache, cwd, (m) =>
+            this.outputChannel.warn(m),
+          ),
+        );
       },
       // onEvents
       (jsonLines: string) => {
-        cycleJsonAccumulator += jsonLines;
-        const run = this.activeRuns.get(pkgScope);
-        if (run) {
-          this.applyWatchEvents(run, jsonLines);
-        }
+        this.activeCycles.get(pkgScope)?.apply(jsonLines);
       },
+      // onCycleEnd
+      (exitCode: number, ended?: string) => finishCycle(exitCode, ended),
       // onError
       (msg: string) => {
         this.outputChannel.error(`[watch] ${msg}`);
@@ -316,23 +415,16 @@ export class WatchManager implements vscode.Disposable {
           this.registry.crash(recordId);
           this.watchRecordIds.delete(pkgScope);
         }
-        const run = this.activeRuns.get(pkgScope);
-        if (run) {
-          run.appendOutput(
+        this.activeCycles
+          .get(pkgScope)
+          ?.run.appendOutput(
             "\r\n[watch] Process exited unexpectedly — results may be incomplete\r\n",
           );
-          run.end();
-          this.activeRuns.delete(pkgScope);
-        }
-        this.controller.saveResults();
-
-        // Fire cycle complete with accumulated JSON
-        if (cycleJsonAccumulator) {
-          this.onCycleComplete(cycleJsonAccumulator, pkgScope, cwd);
-        }
+        finishCycle();
 
         // Remove from map
         this.watchers.delete(pkgScope);
+        this.endSession(pkgScope);
         this.updateStatusBar();
       },
     );
@@ -343,7 +435,22 @@ export class WatchManager implements vscode.Disposable {
       packages: [pkgScope],
     }).id;
     this.watchRecordIds.set(pkgScope, recordId);
+    this.endSession(pkgScope);
+    this.watchSessions.set(
+      pkgScope,
+      sessions.add({
+        kind: "watch",
+        folder: cwd,
+        target: pkgScope,
+        stop: () => this.stop(pkgScope),
+      }),
+    );
     this.updateStatusBar();
+  }
+
+  private endSession(pkgScope: string): void {
+    this.watchSessions.get(pkgScope)?.dispose();
+    this.watchSessions.delete(pkgScope);
   }
 
   stop(pkgScope: string): void {
@@ -358,11 +465,12 @@ export class WatchManager implements vscode.Disposable {
       watcher.dispose();
       this.watchers.delete(pkgScope);
     }
+    this.endSession(pkgScope);
 
-    const run = this.activeRuns.get(pkgScope);
-    if (run) {
-      run.end();
-      this.activeRuns.delete(pkgScope);
+    const cycle = this.activeCycles.get(pkgScope);
+    if (cycle) {
+      cycle.run.end();
+      this.activeCycles.delete(pkgScope);
     }
 
     this.updateStatusBar();
@@ -378,14 +486,13 @@ export class WatchManager implements vscode.Disposable {
         this.registry.cancel(recordId);
       }
       watcher.dispose(forceKill);
-      const run = this.activeRuns.get(scope);
-      if (run) {
-        run.end();
-      }
+      this.activeCycles.get(scope)?.run.end();
     }
     this.watchRecordIds.clear();
+    for (const s of this.watchSessions.values()) s.dispose();
+    this.watchSessions.clear();
     this.watchers.clear();
-    this.activeRuns.clear();
+    this.activeCycles.clear();
     this.updateStatusBar();
   }
 
@@ -407,28 +514,5 @@ export class WatchManager implements vscode.Disposable {
       this.statusBar.tooltip = `${count} active watch process${count > 1 ? "es" : ""} — click to stop all`;
       this.statusBar.show();
     }
-  }
-
-  private applyWatchEvents(run: vscode.TestRun, jsonLines: string): void {
-    const events = parseTestEvents(jsonLines);
-
-    const byPackage = new Map<string, TestEvent[]>();
-    for (const event of events) {
-      let group = byPackage.get(event.Package);
-      if (!group) {
-        group = [];
-        byPackage.set(event.Package, group);
-      }
-      group.push(event);
-    }
-
-    for (const [importPath, pkgEvents] of byPackage) {
-      const pkgDir = this.cache.resolveImportPath(importPath);
-      if (pkgDir) {
-        applyResults(this.controller, run, pkgEvents, importPath, pkgDir);
-      }
-    }
-
-    resolveAncestorItems(run, this.controller);
   }
 }

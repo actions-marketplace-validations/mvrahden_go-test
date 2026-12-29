@@ -9,25 +9,111 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: The release may be published from this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: bash .github/scripts/release-preflight.sh --tagged "$TAG" "$GITHUB_SHA"
+
+  tag-lint-plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: preflight
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Tag the golangci plugin module
+        id: plugin-tag
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          tag="pkg/lint/golangci/$TAG"
+          if ! git cat-file -e "$GITHUB_SHA:pkg/lint/golangci/go.mod" 2>/dev/null; then
+            echo "no golangci plugin module at $GITHUB_SHA"
+            exit 0
+          fi
+          at=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk '{ sha = $1 } END { print sha }')
+          if [ -n "$at" ]; then
+            if [ "$at" != "$GITHUB_SHA" ]; then
+              echo "::error::$tag points at $at, not at the release commit $GITHUB_SHA"
+              exit 1
+            fi
+            echo "$tag already points at $GITHUB_SHA"
+            exit 0
+          fi
+          git -c tag.gpgSign=false tag "$tag" "$GITHUB_SHA"
+          git push origin "refs/tags/$tag"
+
   test:
     runs-on: ubuntu-latest
+    needs: preflight
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # Pinned, not "stable": a release must never be the first
-          # place a new toolchain runs. Keep in step with quality.yml.
-          go-version: "1.27"
-      - run: go vet ./... ./examples/...
-      - run: go test -ldflags=-checklinkname=0 ./... -race
-      - run: go run ./cmd/gotest spec --no-color --min=40 ./... ./examples/... -race
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-go
+      - run: make checks lint test SPEC_FLAGS="--no-color"
+
+  drill:
+    runs-on: ubuntu-latest
+    needs: preflight
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-go
+      - name: Drill
+        env:
+          DRILL_SHARD: ${{ matrix.shard }}/6
+          DRILL_LOGS: ${{ runner.temp }}/drill-logs
+          DRILL_TIMINGS: tests/drill/timings.json
+        run: make drill
+      - name: Keep drill logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: drill-${{ matrix.shard }}
+          path: ${{ runner.temp }}/drill-logs
+          if-no-files-found: ignore
+
+  drill-shards:
+    needs: drill
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: drill-*
+          path: ${{ runner.temp }}/drill-logs
+      - uses: ./.github/actions/setup-go
+      - name: Shards agree on one assignment
+        run: bash tests/drill/drill.sh --check-shards "${{ runner.temp }}/drill-logs"
 
   build:
     runs-on: ubuntu-latest
-    needs: test
+    timeout-minutes: 5
+    needs: [preflight, test, drill-shards]
+    permissions:
+      contents: read
     strategy:
       matrix:
         include:
@@ -44,47 +130,88 @@ jobs:
           - goos: windows
             goarch: arm64
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          # Pinned, not "stable": a release must never be the first
-          # place a new toolchain runs. Keep in step with quality.yml.
-          go-version: "1.27"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-go
       - name: Build
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
+          TAG: ${{ github.event.release.tag_name }}
         run: |
           ext=""
           if [ "$GOOS" = "windows" ]; then ext=".exe"; fi
-          version="${{ github.event.release.tag_name }} ($(git rev-parse --short HEAD))"
+          version="$TAG ($(git rev-parse --short HEAD))"
           go build -ldflags="-s -w -X 'github.com/mvrahden/go-test/internal/about.Version=${version}'" -o "gotest-${GOOS}-${GOARCH}${ext}" ./cmd/gotest
+      - name: Keep the binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gotest-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: gotest-*
+          if-no-files-found: error
+
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: build
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-go
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: gotest-*
+          path: dist
+          merge-multiple: true
+      - name: Smoke-run the binary
+        id: smoke
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          bin="$PWD/dist/gotest-linux-amd64"
+          chmod +x "$bin"
+          reported=$("$bin" version)
+          case "$reported" in
+            "gotest $TAG ("*) ;;
+            *) echo "::error::gotest-linux-amd64 reports '$reported', not $TAG"; exit 1 ;;
+          esac
+          (cd examples && "$bin" ./cart/...)
       - name: Upload to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
         run: |
-          gh release upload "${{ github.event.release.tag_name }}" gotest-*
+          gh release upload "$TAG" dist/gotest-*
 
   update-major-tag:
+    if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-latest
-    needs: build
+    timeout-minutes: 5
+    needs: publish
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Update v1 tag
+        env:
+          TAG: ${{ github.event.release.tag_name }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          tag="${{ github.event.release.tag_name }}"
+          tag="$TAG"
           major="${tag%%.*}"
           git tag -fa "$major" -m "$major"
           git push origin "$major" --force
 
   extension:
-    needs: build
+    if: ${{ !github.event.release.prerelease }}
+    needs: publish
+    permissions:
+      contents: write
+      id-token: write
     uses: ./.github/workflows/extension-release.yml
     with:
       tag: ${{ github.event.release.tag_name }}
     secrets:
-      MARKETPLACE_TOKEN: ${{ secrets.VSCE_PAT }}
       OPENVSX_TOKEN: ${{ secrets.OVSX_PAT }}

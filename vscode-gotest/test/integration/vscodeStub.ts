@@ -13,9 +13,15 @@ export interface StubPanel {
   webview: {
     html: string;
     cspSource: string;
-    onDidReceiveMessage: () => void;
+    onDidReceiveMessage: (handler: (msg: unknown) => void) => void;
+    // What the webview's script would post, delivered to the panel.
+    post?: (msg: unknown) => void;
     asWebviewUri: (u: unknown) => unknown;
+    // What the host posted to the webview, in order.
+    posted: unknown[];
+    postMessage: (msg: unknown) => Promise<boolean>;
   };
+  onDidChangeViewState: () => void;
   onDidDispose: () => void;
   reveal: () => void;
   dispose: () => void;
@@ -30,6 +36,8 @@ export interface StubState {
   panels: StubPanel[];
   controllers?: unknown[];
   config?: Record<string, unknown>;
+  // What diagnostic collections hold, by collection name and file.
+  diagnostics?: Map<string, Map<string, unknown[]>>;
 }
 
 export function createStubState(): StubState {
@@ -85,6 +93,16 @@ export function buildVscodeStub(state: StubState) {
         public range: unknown,
       ) {}
     },
+    CodeLens: class {
+      constructor(
+        public range: unknown,
+        public command?: {
+          title: string;
+          command: string;
+          arguments?: unknown[];
+        },
+      ) {}
+    },
     // Coverage value types. Real classes rather than spies, so a test can read
     // the covered file and its statement counts back out.
     StatementCoverage: class {
@@ -114,6 +132,55 @@ export function buildVscodeStub(state: StubState) {
       ) {}
     },
     StatusBarAlignment: { Left: 1, Right: 2 },
+    DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+    Diagnostic: class {
+      source?: string;
+      code?: unknown;
+      constructor(
+        public range: unknown,
+        public message: string,
+        public severity?: number,
+      ) {}
+    },
+    CodeActionKind: { QuickFix: "quickfix" },
+    CodeAction: class {
+      edit?: unknown;
+      command?: unknown;
+      diagnostics?: unknown[];
+      constructor(
+        public title: string,
+        public kind?: unknown,
+      ) {}
+    },
+    // Records its replacements so a test can apply them to text itself.
+    WorkspaceEdit: class {
+      replacements: {
+        uri: { fsPath: string };
+        range: unknown;
+        text: string;
+      }[] = [];
+      replace(uri: { fsPath: string }, range: unknown, text: string) {
+        this.replacements.push({ uri, range, text });
+      }
+    },
+    languages: {
+      createDiagnosticCollection: (name: string) => {
+        const all = (state.diagnostics ??= new Map());
+        const files = new Map<string, unknown[]>();
+        all.set(name, files);
+        return {
+          set: (entries: [{ fsPath: string }, unknown[] | undefined][]) => {
+            for (const [uri, diags] of entries) {
+              if (diags) files.set(uri.fsPath, diags);
+              else files.delete(uri.fsPath);
+            }
+          },
+          delete: (uri: { fsPath: string }) => files.delete(uri.fsPath),
+          clear: () => files.clear(),
+          dispose: () => {},
+        };
+      },
+    },
     RelativePattern: class {
       constructor(
         public base: unknown,
@@ -135,7 +202,7 @@ export function buildVscodeStub(state: StubState) {
         get: (key: string, fallback?: unknown) => {
           if (state.config && key in state.config) return state.config[key];
           if (key === "cliPath") return state.cliPath;
-          if (key === "specView.autoRefresh") return state.autoRefresh;
+          if (key === "panel.autoRefresh") return state.autoRefresh;
           if (key === "buildTags") return "";
           if (key === "modulePath") return undefined;
           return fallback;
@@ -153,6 +220,7 @@ export function buildVscodeStub(state: StubState) {
         dispose: () => {},
       }),
       onDidChangeWorkspaceFolders: () => ({ dispose: () => {} }),
+      textDocuments: [],
       onDidSaveTextDocument: () => ({ dispose: () => {} }),
     },
     window: {
@@ -161,9 +229,17 @@ export function buildVscodeStub(state: StubState) {
           webview: {
             html: "",
             cspSource: "vscode-resource:",
-            onDidReceiveMessage: () => {},
+            onDidReceiveMessage: (handler: (msg: unknown) => void) => {
+              panel.webview.post = handler;
+            },
             asWebviewUri: (u: unknown) => u,
+            posted: [],
+            postMessage: (msg: unknown) => {
+              panel.webview.posted.push(msg);
+              return Promise.resolve(true);
+            },
           },
+          onDidChangeViewState: () => {},
           onDidDispose: () => {},
           reveal: () => {},
           dispose: () => {},

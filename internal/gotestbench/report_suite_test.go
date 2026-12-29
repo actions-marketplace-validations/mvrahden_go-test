@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/mvrahden/go-test/internal/gotestbench"
+	"github.com/mvrahden/go-test/internal/gotestspec"
 	"github.com/mvrahden/go-test/pkg/gotest"
 )
 
@@ -12,7 +13,9 @@ import (
 type ReportTestSuite struct{}
 
 func (s *ReportTestSuite) SuiteConfig() gotest.SuiteConfig {
-	return gotest.SuiteConfig{Parallel: true}
+	cfg := gotest.DefaultSuiteConfig()
+	cfg.Parallel = true
+	return cfg
 }
 
 func (s *ReportTestSuite) TestNewReport(t *gotest.T) {
@@ -21,7 +24,7 @@ func (s *ReportTestSuite) TestNewReport(t *gotest.T) {
 	}}
 
 	t.When("no comparison ran", func(w *gotest.T) {
-		report := gotestbench.NewReport(base, nil, nil)
+		report := gotestbench.NewReport(base, nil, nil, nil)
 
 		w.It("stamps schema version 1", func(it *gotest.T) {
 			gotest.Equal(it, 1, report.SchemaVersion)
@@ -41,7 +44,7 @@ func (s *ReportTestSuite) TestNewReport(t *gotest.T) {
 			{Key: "pkg CacheTestSuite/BenchmarkGetHit", OldNs: 100, NewNs: 112.3, PercentChange: 12.3, Significant: true},
 		}
 		gate := gotestbench.GateVerdict(deltas, 5)
-		report := gotestbench.NewReport(base, deltas, &gate)
+		report := gotestbench.NewReport(base, deltas, &gate, nil)
 
 		w.It("round-trips deltas with their contract field names", func(it *gotest.T) {
 			data, err := gotestbench.MarshalReport(report)
@@ -102,6 +105,31 @@ func (s *ReportTestSuite) TestGateVerdict(t *gotest.T) {
 			gotest.Zero(it, verdict.WorstPct)
 			gotest.Zero(it, verdict.WorstKey)
 			gotest.False(it, verdict.Breached)
+		})
+	})
+}
+
+func (s *ReportTestSuite) TestFailuresOf(t *gotest.T) {
+	fail := func(name string, output []string, children ...*gotestspec.Node) *gotestspec.Node {
+		return &gotestspec.Node{Name: name, Kind: gotestspec.KindBenchmark, Status: gotestspec.StatusFail, Output: output, Children: children}
+	}
+	pkgs := []*gotestspec.Package{
+		{Path: "pkg", Status: gotestspec.StatusFail, Nodes: []*gotestspec.Node{
+			fail("BenchmarkCacheTestSuite", []string{"BenchmarkCacheTestSuite\n"},
+				fail("BenchmarkGet", []string{"BenchmarkCacheTestSuite/BenchmarkGet\n", "panic: boom\n"})),
+			fail("BenchmarkBare", []string{"    bare_test.go:9: off\n"}),
+		}},
+		{Path: "crashed", Status: gotestspec.StatusFail, Output: []string{"fatal error: all goroutines are asleep\n"}},
+	}
+
+	t.When("benchmarks, a bare one and a package failed", func(w *gotest.T) {
+		failures := gotestbench.FailuresOf(pkgs)
+		w.It("keys each as its result is keyed, with what it printed", func(it *gotest.T) {
+			gotest.Equal(it, []gotestbench.Failure{
+				{Package: "pkg", Suite: "CacheTestSuite", Name: "BenchmarkGet", Output: "panic: boom"},
+				{Package: "pkg", Name: "BenchmarkBare", Output: "bare_test.go:9: off"},
+				{Package: "crashed", Output: "fatal error: all goroutines are asleep"},
+			}, failures)
 		})
 	})
 }

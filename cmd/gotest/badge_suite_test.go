@@ -15,9 +15,7 @@ import (
 type SummaryBadgeTestSuite struct{}
 
 func (s *SummaryBadgeTestSuite) SuiteConfig() gotest.SuiteConfig {
-	cfg := gotest.DefaultSuiteConfig()
-	cfg.Parallel = true
-	return cfg
+	return gotest.SuiteConfig{Parallel: true}
 }
 
 type badgeCtx struct{ dir string }
@@ -34,7 +32,7 @@ func (s *SummaryBadgeTestSuite) TestFlagIsASummaryValueFlag(t *gotest.T, _ *badg
 	t.It("is accepted by summary and routed to gotest's own args", func(it *gotest.T) {
 		own, goTest, err := main.SplitArgs([]string{"--badge=coverage.svg", "-race", "./..."}, main.ExportSummaryAllowed)
 		gotest.NoError(it, err)
-		gotest.Equal(it, []string{"--badge=coverage.svg"}, own)
+		gotest.Equal(it, map[string]string{"--badge": "coverage.svg"}, own.Snapshot())
 		gotest.Equal(it, []string{"-race", "./..."}, goTest)
 	})
 
@@ -70,6 +68,14 @@ func (s *SummaryBadgeTestSuite) TestBadgeForcesACoverageProfile(t *gotest.T, _ *
 			gotest.NoError(it, err)
 			gotest.Equal(it, "c.out", profile)
 			gotest.Equal(it, []string{"-coverprofile=c.out"}, args)
+		})
+
+		w.It("reuses a profile given as a separate argument", func(it *gotest.T) {
+			args, profile, cleanup, err := main.ExportEnsureCoverProfile([]string{"-coverprofile", "c.out", "-v"}, true)
+			cleanup()
+			gotest.NoError(it, err)
+			gotest.Equal(it, "c.out", profile)
+			gotest.Equal(it, []string{"-coverprofile", "c.out", "-v"}, args)
 		})
 	})
 }
@@ -112,5 +118,24 @@ func (s *SummaryBadgeTestSuite) TestRendersBadgeFromReportedProfile(t *gotest.T,
 			_, err := os.Stat(noBadge)
 			gotest.ErrorIs(it, err, os.ErrNotExist)
 		})
+	})
+}
+
+// An --output the summary cannot create is the command failing, not the
+// run: the exit code has to say so, as spec's does.
+func (s *SummaryBadgeTestSuite) TestUnwritableOutputExits2(t *gotest.T, ctx *badgeCtx) {
+	stream := filepath.Join(ctx.dir, "events.json")
+	gotest.NoError(t, os.WriteFile(stream, []byte(`{"Action":"run","Package":"example.com/pkg","Test":"TestOK"}
+{"Action":"pass","Package":"example.com/pkg","Test":"TestOK"}
+{"Action":"pass","Package":"example.com/pkg"}
+`), 0o600))
+	blocker := filepath.Join(ctx.dir, "not-a-dir")
+	gotest.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
+	out := filepath.Join(blocker, "summary.md")
+
+	code := main.ExportRunSummaryFromInput(stream, "md", out, "", true, false, false, "")
+
+	t.It("exits 2", func(it *gotest.T) {
+		gotest.Equal(it, 2, code)
 	})
 }

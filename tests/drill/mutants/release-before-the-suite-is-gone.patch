@@ -1,0 +1,12 @@
+Expect: ^FAIL .*conformance/fixtures .* / releases the fixture only once that process is gone \(
+Clause: when the last suite reading a shared fixture returns while a process it started still runs → releases the fixture only once that process is gone
+--- a/internal/gotestrunner/dispatch.go
++++ b/internal/gotestrunner/dispatch.go
+@@ -153,6 +153,7 @@
+ 		}
+ 		env = r.locks.withHeld(env)
+ 	}
++	r.done(&t)
+ 	r.clock.run(t.Group, func() {
+ 		traceSuite("suite-start", &t, keys)
+ 		runRecorded(r.ctx, r.collector, t.Package, idx, t, env, r.collector.UsesTest2JSON())

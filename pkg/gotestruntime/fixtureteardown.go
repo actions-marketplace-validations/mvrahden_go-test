@@ -40,13 +40,18 @@ type FixtureTeardown struct {
 // the process from a goroutine and take every sibling's teardown down with it —
 // the fixtures that had already started releasing resources would never finish.
 func RunFixtureTeardown(ctx context.Context, td FixtureTeardown) (failed bool) {
+	return runFixtureTeardown(ctx, td) != nil
+}
+
+// runFixtureTeardown is RunFixtureTeardown returning what failed.
+func runFixtureTeardown(ctx context.Context, td FixtureTeardown) (err error) {
 	if td.AfterAll == nil {
-		return false
+		return nil
 	}
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintf(os.Stderr, "%s.AfterAll panicked: %v\n\n%s\n", td.Name, r, debug.Stack())
-			failed = true
+			err = fmt.Errorf("panicked: %v", r)
 		}
 	}()
 
@@ -58,20 +63,34 @@ func RunFixtureTeardown(ctx context.Context, td FixtureTeardown) (failed bool) {
 	}
 	defer cancel()
 
-	err := td.AfterAll(ctx)
+	err = td.AfterAll(ctx)
 	if err == nil && td.Budget > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		// Teardown that ignores the context still overran the budget it was
 		// given; without this a declared Timeout would bound setup by verdict
 		// but teardown only by a context it is free to ignore. Only a declared
 		// budget, though — failing a fixture against a default its author
 		// never wrote is not a verdict they could act on.
-		err = fmt.Errorf("exceeded its configured Timeout of %s", td.Budget)
+		err = fmt.Errorf("exceeded its configured Timeout of %s", scaleTimeout(td.Budget))
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s.AfterAll failed: %v\n", td.Name, err)
-		return true
 	}
-	return false
+	return err
+}
+
+// SetupBudget is how long s may take at most: every attempt's Timeout, the
+// delays between attempts and, when there is an AfterAll, the release between
+// them, each bounded by the Timeout too. Zero when the Timeout is unbounded.
+func SetupBudget(s FixtureSetup) time.Duration {
+	if s.Timeout <= 0 {
+		return 0
+	}
+	retries := time.Duration(s.Retries)
+	budget := s.Timeout*(1+retries) + s.RetryDelay*retries
+	if s.AfterAll != nil {
+		budget += s.Timeout * retries
+	}
+	return budget
 }
 
 // SupervisorBudget is how long a fixture's own lifecycle stage may take, for
@@ -79,13 +98,12 @@ func RunFixtureTeardown(ctx context.Context, td FixtureTeardown) (failed bool) {
 // generated shared-fixture subprocess reports its budget through this too — it
 // used to carry a textual mirror, held in sync only by a generator test.
 //
-// Under literal config semantics a zero Timeout is the spelling of "no
-// deadline", and a negative one is the documented "disabled" — neither means
-// "takes no time". Reading them as zero would hand the supervisor a budget
-// short enough to force-kill a teardown that is still releasing resources, and
-// a signalled process reports no meaningful exit status, so the run would
-// still be green. An unbounded fixture still needs headroom: fall back to the
-// default floor.
+// A negative Timeout (gotest.NoDeadline) means "no deadline", not "takes no
+// time", and a zero one only reaches here from a hand-built node. Reading either
+// as zero would hand the supervisor a budget short enough to force-kill a
+// teardown that is still releasing resources, and a signalled process reports
+// no meaningful exit status, so the run would still be green. An unbounded
+// fixture still needs headroom: fall back to the default floor.
 func SupervisorBudget(timeout time.Duration) time.Duration {
 	if timeout <= 0 {
 		return gotest.DefaultFixtureConfig().Timeout

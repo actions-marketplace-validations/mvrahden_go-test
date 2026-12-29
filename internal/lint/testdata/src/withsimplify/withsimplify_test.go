@@ -1,4 +1,4 @@
-package withsimplify //nolint:stdlib-test
+package withsimplify //nolint:stdlib-test // stdlib tests are this fixture's input
 
 import (
 	"errors"
@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/mvrahden/go-test/pkg/gotest"
 )
@@ -71,12 +72,12 @@ func TestTrueNilNonComparable(t *testing.T) {
 func TestTrueLen(t *testing.T) {
 	s := []int{1, 2, 3}
 	gotest.True(t, len(s) == 0) // want `use Empty instead of True for len == 0 check`
-	gotest.True(t, len(s) != 0) // want `use NotEmpty instead of True for len == 0 check`
+	gotest.True(t, len(s) != 0) // want `use NotEmpty instead of True for len != 0 check`
 	gotest.True(t, len(s) > 0)  // want `use NotEmpty instead of True for len > 0 check`
 	gotest.True(t, len(s) >= 1) // want `use NotEmpty instead of True for len >= 1 check`
 	gotest.True(t, len(s) == 3) // want `use Len instead of True for len comparison`
 	gotest.True(t, 0 == len(s)) // want `use Empty instead of True for len == 0 check`
-	gotest.True(t, 0 != len(s)) // want `use NotEmpty instead of True for len == 0 check`
+	gotest.True(t, 0 != len(s)) // want `use NotEmpty instead of True for len != 0 check`
 	gotest.True(t, 3 == len(s)) // want `use Len instead of True for len comparison`
 }
 
@@ -161,7 +162,7 @@ func TestFalseNilNonComparable(t *testing.T) {
 func TestFalseLen(t *testing.T) {
 	s := []int{1, 2, 3}
 	gotest.False(t, len(s) == 0) // want `use NotEmpty instead of False for len == 0 check`
-	gotest.False(t, len(s) != 0) // want `use Empty instead of False for len == 0 check`
+	gotest.False(t, len(s) != 0) // want `use Empty instead of False for len != 0 check`
 	gotest.False(t, len(s) > 0)  // want `use Empty instead of False for len > 0 check`
 	gotest.False(t, len(s) >= 1) // want `use Empty instead of False for len >= 1 check`
 	gotest.False(t, 0 == len(s)) // want `use NotEmpty instead of False for len == 0 check`
@@ -368,10 +369,10 @@ func TestFuncNilComparison(t *testing.T) {
 // === Nil/NotNil type guard ===
 
 func TestNilTypeGuard(t *testing.T) {
-	// error — should use NoError/Error
+	// error — NoError/Error, without a fix: Nil looks through to a nil pointer it holds
 	var err error
-	gotest.Nil(t, err)    // want `use NoError instead of Nil for error nil check`
-	gotest.NotNil(t, err) // want `use Error instead of NotNil for error nil check`
+	gotest.Nil(t, err)    // want `use NoError instead of Nil for error nil check — Nil looks through the error to a nil pointer it holds`
+	gotest.NotNil(t, err) // want `use Error instead of NotNil for error nil check — NotNil looks through the error`
 
 	// pointer — should use Zero/NotZero
 	var p *int
@@ -383,10 +384,10 @@ func TestNilTypeGuard(t *testing.T) {
 	gotest.Nil(t, ch)    // want `use Zero instead of Nil for nil check`
 	gotest.NotNil(t, ch) // want `use NotZero instead of NotNil for nil check`
 
-	// interface — should use Zero/NotZero
+	// interface — Zero/NotZero, without a fix: Nil looks through to a nil pointer it holds
 	var iface any
-	gotest.Nil(t, iface)    // want `use Zero instead of Nil for nil check`
-	gotest.NotNil(t, iface) // want `use NotZero instead of NotNil for nil check`
+	gotest.Nil(t, iface)    // want `use Zero instead of Nil for nil check — Nil looks through the interface to a nil pointer it holds`
+	gotest.NotNil(t, iface) // want `use NotZero instead of NotNil for nil check — NotNil looks through the interface`
 
 	// non-nilable — type guard error
 	gotest.Nil(t, 42)    // want `type int is not nilable`
@@ -398,10 +399,10 @@ func TestNilTypeGuard(t *testing.T) {
 // === Empty/NotEmpty type guard ===
 
 func TestEmptyTypeGuard(t *testing.T) {
-	// error — should use NoError/Error
+	// error — NoError/Error, without a fix: Empty looks through to the value it holds
 	var err error
-	gotest.Empty(t, err)    // want `use NoError instead of Empty for error empty check`
-	gotest.NotEmpty(t, err) // want `use Error instead of NotEmpty for error empty check`
+	gotest.Empty(t, err)    // want `use NoError instead of Empty for error empty check — Empty looks through the error to the value it holds`
+	gotest.NotEmpty(t, err) // want `use Error instead of NotEmpty for error empty check — NotEmpty looks through the error`
 
 	// non-emptyable — type guard error
 	gotest.Empty(t, 42)    // want `type int cannot be empty`
@@ -475,8 +476,9 @@ func TestConstFirstSimplify(t *testing.T) {
 	gotest.True(t, x == limit) // want `use Equal instead of True for == comparison`
 }
 
-// === mixed static operand types: any-typed sides bridge via conversion;
-// other mismatches stay untouched ===
+// === mixed static operand types: an any-typed side beside a pointer-free
+// concrete type bridges via conversion — the comparison pins the dynamic
+// type; other mismatches stay untouched ===
 
 type mixedErr struct{ msg string }
 
@@ -488,10 +490,85 @@ func TestMixedTypeSimplify(t *testing.T) {
 	gotest.True(t, row["id"] == id)     // want `use Equal instead of True for == comparison`
 	gotest.False(t, row["id"] == id)    // want `use NotEqual instead of False for == comparison`
 	gotest.True(t, row["id"] == "gone") // want `use Equal instead of True for == comparison`
-	var boom error = &mixedErr{msg: "boom"}
-	target := &mixedErr{msg: "boom"}
-	gotest.True(t, boom == target)
 	xs := []int{1}
 	ys := []string{"a"}
 	gotest.True(t, reflect.DeepEqual(xs, ys))
+}
+
+// === identity: DeepEqual agrees with == except where it reaches a pointer.
+// Pointers get Same/NotSame; a struct or array holding one, and two
+// interfaces, map to nothing; chan and unsafe.Pointer are identity in both ===
+
+type node struct{ v int }
+
+type ref *node
+
+type holder struct{ p *node }
+
+type flat struct{ v int }
+
+func TestPointerIdentity(t *testing.T) {
+	a, b := &node{1}, &node{1}
+	gotest.True(t, a == b)  // want `use Same instead of True for pointer == comparison`
+	gotest.False(t, a == b) // want `use NotSame instead of False for pointer == comparison`
+	gotest.True(t, a != b)  // want `use NotSame instead of True for pointer != comparison`
+	gotest.False(t, a != b) // want `use Same instead of False for pointer != comparison`
+	var p, q ref = a, b
+	gotest.True(t, p == q) // want `use Same instead of True for pointer == comparison`
+	gotest.True(t, p == a) // want `use Same instead of True for pointer == comparison`
+	var x, y any = a, b
+	gotest.True(t, x == y)
+	gotest.True(t, x == a)
+	u, v := unsafe.Pointer(a), unsafe.Pointer(b)
+	gotest.True(t, u == v) // want `use Equal instead of True for == comparison`
+}
+
+func TestReachesPointer(t *testing.T) {
+	h1, h2 := holder{&node{1}}, holder{&node{1}}
+	gotest.True(t, h1 == h2)
+	gotest.False(t, h1 != h2)
+	arr1, arr2 := [1]*node{h1.p}, [1]*node{h2.p}
+	gotest.True(t, arr1 == arr2)
+	var n any = h1
+	gotest.True(t, n == h2)
+	f1, f2 := flat{1}, flat{1}
+	gotest.True(t, f1 == f2) // want `use Equal instead of True for == comparison`
+	var m any = f1
+	gotest.True(t, m == f2) // want `use Equal instead of True for == comparison`
+	c1, c2 := make(chan int), make(chan int)
+	gotest.True(t, c1 == c2) // want `use Equal instead of True for == comparison`
+}
+
+// === errors: == on two errors is identity, which Equal weakens to structure
+// and ErrorIs to the unwrap chain — so ErrorIs is named, never applied ===
+
+var errIdentity = errors.New("identity")
+
+func TestErrorIdentity(t *testing.T) {
+	var err error = errIdentity
+	gotest.True(t, err == errIdentity)  // want `use ErrorIs instead of True for error == comparison — errors.Is also matches wrapped errors`
+	gotest.False(t, err != errIdentity) // want `use ErrorIs instead of False for error != comparison — errors.Is also matches wrapped errors`
+	gotest.False(t, err == errIdentity)
+	gotest.True(t, err != errIdentity)
+	target := &mixedErr{msg: "boom"}
+	gotest.True(t, err == target) // want `use ErrorIs instead of True for error == comparison — errors.Is also matches wrapped errors`
+	gotest.False(t, err == target)
+}
+
+// === Comments inside a rewritten assertion survive the fix ===
+
+func double(n int) int { return 2 * n }
+
+func TestSimplifyKeepsComments(t *testing.T) {
+	a, b := 1, 2
+	var s []int
+	gotest.True(t, a == /* expected */ b)             // want `use Equal instead of True for == comparison`
+	gotest.True(t, a != b /* why */, "differ")        // want `use NotEqual instead of True for != comparison`
+	gotest.True(t, double(1 /* one */) == 2)          // want `use Equal instead of True for == comparison`
+	gotest.Len(t, s /* none yet */, 0, "empty %d", 1) // want `use Empty instead of Len for zero length check`
+	gotest.True(t, len(s) == 0,                       // want `use Empty instead of True for len == 0 check`
+		// the reason
+		"no items")
+	check := func() { gotest.True(t, a == /* inline */ b) } // want `use Equal instead of True for == comparison`
+	check()
 }

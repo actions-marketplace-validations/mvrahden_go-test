@@ -1,11 +1,18 @@
 import * as vscode from "vscode";
+import { sessions } from "./sessions.js";
 import { ManagedChild } from "./managedChild.js";
 import type { PrepareOutput } from "./types.js";
-import { buildCliCommand, formatCliCommand, scopedConfig } from "./cli.js";
+import {
+  buildCliCommand,
+  formatCliCommand,
+  offerCliUpgrade,
+  scopedConfig,
+} from "./cli.js";
 import { killProcessTree } from "./runnerUtils.js";
 
 export class DebugLauncher implements vscode.Disposable {
   private readonly prepareProcesses = new Map<string, ManagedChild>();
+  private readonly prepareSessions = new Map<string, vscode.Disposable>();
   private sessionListener: vscode.Disposable | undefined;
 
   constructor(private readonly outputChannel: vscode.LogOutputChannel) {}
@@ -26,6 +33,27 @@ export class DebugLauncher implements vscode.Disposable {
       return;
     }
 
+    return this.launchWithFilter(pkgDir, buildRunFilter(items), token);
+  }
+
+  // debugPattern launches the debugger against an explicit -test.run
+  // pattern — the entry point for fuzz surfaces, where the target is a
+  // generated top-level wrapper (and optionally a single corpus entry)
+  // rather than a TestItem selection.
+  async debugPattern(pkgDir: string, runFilter: string): Promise<void> {
+    const cts = new vscode.CancellationTokenSource();
+    try {
+      return await this.launchWithFilter(pkgDir, runFilter, cts.token);
+    } finally {
+      cts.dispose();
+    }
+  }
+
+  private async launchWithFilter(
+    pkgDir: string,
+    runFilter: string | undefined,
+    token: vscode.CancellationToken,
+  ): Promise<void> {
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(
       vscode.Uri.file(pkgDir),
     );
@@ -57,6 +85,7 @@ export class DebugLauncher implements vscode.Disposable {
       prepare = result.output;
       managed = result.managed;
     } catch (err: unknown) {
+      if (offerCliUpgrade(err)) return;
       const message =
         err instanceof Error ? err.message : "Unknown error running prepare";
       vscode.window.showErrorMessage(`gotest prepare failed: ${message}`);
@@ -66,12 +95,21 @@ export class DebugLauncher implements vscode.Disposable {
     const prepareKey = `gotest-prepare:${pkgDir}`;
     this.killPrepareProcess(prepareKey);
     this.prepareProcesses.set(prepareKey, managed);
+    this.prepareSessions.set(
+      prepareKey,
+      sessions.add({
+        kind: "prepare",
+        folder: workspaceFolder.uri.fsPath,
+        target: pkgDir,
+        stop: () => this.killPrepareProcess(prepareKey),
+      }),
+    );
 
-    const runFilter = buildRunFilter(items);
-
-    const extraBuildFlags = scopedConfig(workspaceFolder.uri.fsPath).get<
-      string[]
-    >("buildFlags", []);
+    const config = scopedConfig(workspaceFolder.uri.fsPath);
+    const extraBuildFlags = config.get<string[]>("buildFlags", []);
+    // The overlay's harness is constrained to its tags: built without them,
+    // it is left out and no test runs.
+    const tags = prepare.tags ?? config.get<string>("buildTags", "").trim();
 
     const debugConfig: vscode.DebugConfiguration = {
       type: "go",
@@ -79,8 +117,11 @@ export class DebugLauncher implements vscode.Disposable {
       request: "launch",
       mode: "test",
       program: pkgDir,
-      buildFlags:
-        `-overlay=${prepare.overlayFile} ${extraBuildFlags.join(" ")}`.trim(),
+      buildFlags: [
+        `-overlay=${prepare.overlayFile}`,
+        ...(tags ? [`-tags=${tags.split(/[\s,]+/).join(",")}`] : []),
+        ...extraBuildFlags,
+      ].join(" "),
       args: runFilter ? ["-test.run", runFilter] : [],
       __prepareKey: prepareKey,
     };
@@ -131,9 +172,14 @@ export class DebugLauncher implements vscode.Disposable {
     token: vscode.CancellationToken,
   ): Promise<{ output: PrepareOutput; managed: ManagedChild }> {
     return new Promise((resolve, reject) => {
-      // A daemon: `prepare` blocks until SIGTERM holding shared fixtures open,
-      // so it gets the teardown grace when it is eventually ended.
-      const managed = new ManagedChild(bin, args, { cwd, kind: "prepare" });
+      // A daemon: `prepare` blocks until it is stopped, holding shared fixtures
+      // open, so it gets the teardown grace when it is eventually ended. Its
+      // stdin is ours, not the debug adapter's, so it takes control lines.
+      const managed = new ManagedChild(bin, args, {
+        cwd,
+        kind: "prepare",
+        control: true,
+      });
       const child = managed.child;
       let stdout = "";
       let stderr = "";
@@ -205,6 +251,8 @@ export class DebugLauncher implements vscode.Disposable {
   }
 
   private killPrepareProcess(sessionName: string): void {
+    this.prepareSessions.get(sessionName)?.dispose();
+    this.prepareSessions.delete(sessionName);
     const managed = this.prepareProcesses.get(sessionName);
     if (managed) {
       this.prepareProcesses.delete(sessionName);

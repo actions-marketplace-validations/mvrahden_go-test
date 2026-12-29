@@ -1,0 +1,24 @@
+Expect: ^FAIL .*conformance/fixtures .*ASetupGivenUp.* / fails the run \(
+Clause: when a shared fixture's setup is given up while a sibling that came up is still to be released → fails the run
+--- a/internal/gotestrunner/fixturesession.go
++++ b/internal/gotestrunner/fixturesession.go
+@@ -109,8 +109,6 @@
+ }
+
+ func (f *fixtureSession) fail(err error) {
+-	f.setupErr = err
+-	f.failed.Store(true)
+ 	close(f.gaveUp)
+ }
+
+--- a/internal/gotestrunner/dispatch.go
++++ b/internal/gotestrunner/dispatch.go
+@@ -93,7 +93,7 @@
+ 	}
+ 	if missing != "" {
+ 		traceSuite("given-up", &t, keys)
+-		r.collector.RecordGivenUp(t.Package, idx, t.SuiteName, neverRan(t.SuiteName, missing))
++		r.collector.RecordResult(t.Package, idx, SuiteResult{})
+ 		return
+ 	}
+ 	env, err := r.fixtures.env(r.baseEnv, t.Package, t.SuiteName, keys)

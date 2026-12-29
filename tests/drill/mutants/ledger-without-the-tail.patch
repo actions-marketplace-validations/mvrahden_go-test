@@ -1,0 +1,14 @@
+Expect: ^FAIL .*conformance/fixtures .* / keeps it up through the exclusive suite, starting and releasing it once \(
+Clause: when a shared fixture is read by a concurrent suite and by an exclusive suite after it → keeps it up through the exclusive suite, starting and releasing it once
+--- a/internal/gotestrunner/fixtureledger.go
++++ b/internal/gotestrunner/fixtureledger.go
+@@ -27,6 +27,9 @@
+ 	l := &fixtureLedger{needs: map[string]map[string][]string{}, counts: map[string]int{}, done: map[[2]string]bool{}}
+ 	for _, s := range planned {
+ 		keys := sortedKeys(aliveFixtureKeys([]*PlannedSuite{s}, fixtures))
++		if s.Exclusive {
++			continue
++		}
+ 		if l.needs[s.Package] == nil {
+ 			l.needs[s.Package] = map[string][]string{}
+ 		}

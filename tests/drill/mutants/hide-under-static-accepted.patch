@@ -1,0 +1,13 @@
+Expect: ^FAIL .*conformance/spec .* / refuses with exit 2, naming what it needs or the statuses it accepts
+Clause: when --hide is given with --static or with a status it does not know, or --declared with --static → refuses with exit 2, naming what it needs or the statuses it accepts
+--- a/cmd/gotest/spec.go
++++ b/cmd/gotest/spec.go
+@@ -464,7 +464,7 @@
+ 		return view, fmt.Errorf("--static and --declared are mutually exclusive")
+ 	}
+ 	if own.Given("--hide") {
+-		if static {
++		if static && false {
+ 			return view, fmt.Errorf("--hide leaves out rows by their verdict, and --static has none")
+ 		}
+ 		var hidden []gotestspec.Status

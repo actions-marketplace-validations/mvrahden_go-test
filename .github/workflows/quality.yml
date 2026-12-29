@@ -3,36 +3,129 @@ name: quality
 on:
   push:
     branches: [main]
-    paths-ignore: [vscode-gotest/**]
+    paths-ignore: [vscode-gotest/**, site/**]
   pull_request:
     types: [opened, synchronize, reopened]
-    paths-ignore: [vscode-gotest/**]
+    paths-ignore: [vscode-gotest/**, site/**]
+
+permissions:
+  contents: read
 
 concurrency:
   group: quality-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   quality:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          go-version: "1.27"
-          check-latest: true
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-go
       - name: Format check
         run: make fmt-check
-      - name: Vet
-        run: make vet
+      - name: Workflow and shell lint
+        run: make workflow-lint
+      - name: Drill patches apply
+        run: make drill-check
       - name: Vuln check
         run: make vuln
+      - name: Resolve the golangci-lint pin
+        id: golangci
+        run: echo "version=$(make -s golangci-version)" >> "$GITHUB_OUTPUT"
       - name: Lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
-          # Must ship x/tools >= v0.46.0, the first that reads Go 1.27 export
-          # data. Bump this whenever the Go version above moves.
-          version: v2.13.2
-          args: ./... ./examples/...
-      - name: Lint (gotest)
-        run: go run ./cmd/gotest lint ./... ./examples/...
+          version: ${{ steps.golangci.outputs.version }}
+          install-mode: goinstall
+          args: --allow-parallel-runners ./... ./examples/...
+      - name: Lint (windows)
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        env:
+          GOOS: windows
+        with:
+          version: ${{ steps.golangci.outputs.version }}
+          install-mode: none
+          args: --allow-parallel-runners ./... ./examples/...
+      - name: Lint (darwin)
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        env:
+          GOOS: darwin
+        with:
+          version: ${{ steps.golangci.outputs.version }}
+          install-mode: none
+          args: --allow-parallel-runners ./... ./examples/...
+      - name: Vet and lint (gotest)
+        run: make lint
+      - name: Runtime compatibility
+        run: make runtime-compat
+      - name: Golangci plugin module
+        run: make lint-plugin
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - name: OpenSpec validate
+        run: make spec-validate
+      # The skill's consumer fixture is the only in-repo proof of the
+      # consumer-facing API shape; nothing else builds it.
+      - name: Consumer fixture (skill evals)
+        working-directory: tests/skillevals/writing-gotest-tests/consumer-fixture
+        run: |
+          go build ./... && go vet ./...
+          go tool gotest ./...
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/save-go-cache
+
+  drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-go
+      - name: List the changed files
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git diff --name-only --no-renames "$BASE"...HEAD > "$RUNNER_TEMP/drill-changed.txt" 2>/dev/null; then
+            echo "DRILL_CHANGED=$RUNNER_TEMP/drill-changed.txt" >> "$GITHUB_ENV"
+          else
+            echo "::notice title=drill::no base commit to compare with; every mutant is judged"
+          fi
+      - name: Drill
+        env:
+          DRILL_SHARD: ${{ matrix.shard }}/6
+          DRILL_LOGS: ${{ runner.temp }}/drill-logs
+          DRILL_TIMINGS: tests/drill/timings.json
+        run: make drill
+      - name: Keep drill logs and phase timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: drill-${{ matrix.shard }}
+          path: ${{ runner.temp }}/drill-logs
+          if-no-files-found: ignore
+      - if: ${{ !cancelled() && matrix.shard == 1 }}
+        uses: ./.github/actions/save-go-cache
+
+  drill-shards:
+    needs: drill
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: drill-*
+          path: ${{ runner.temp }}/drill-logs
+      - uses: ./.github/actions/setup-go
+      - name: Shards agree on one assignment
+        run: bash tests/drill/drill.sh --check-shards "${{ runner.temp }}/drill-logs"

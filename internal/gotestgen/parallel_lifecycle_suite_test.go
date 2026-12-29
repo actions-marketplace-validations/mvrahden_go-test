@@ -2,11 +2,14 @@ package gotestgen_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mvrahden/go-test/internal/gotestgen"
@@ -45,7 +48,7 @@ type ParallelLifecycleTestSuite struct{}
 func (s *ParallelLifecycleTestSuite) SuiteConfig() gotest.SuiteConfig {
 	// Exclusive: these methods hold child suites to wall-clock budgets, and a
 	// budget verdict taken on a saturated machine is not a verdict to act on.
-	return gotest.SuiteConfig{Parallel: true, Exclusive: true, Timeout: 3 * time.Minute}
+	return gotest.SuiteConfig{Parallel: true, Exclusive: true}
 }
 
 type childRun struct {
@@ -63,40 +66,39 @@ func runGeneratedSuite(t *gotest.T, name string, timeout ...time.Duration) child
 	if len(timeout) > 0 {
 		limit = timeout[0]
 	}
+	return runGeneratedSuiteArgs(t, name, limit)
+}
+
+// runGeneratedSuiteArgs is [runGeneratedSuite] with extra flags for the child,
+// such as -test.bench.
+func runGeneratedSuiteArgs(t *gotest.T, name string, limit time.Duration, args ...string) childRun {
+	return runGeneratedSuiteEnv(t, name, limit, nil, args...)
+}
+
+// runGeneratedSuiteEnv is runGeneratedSuiteArgs with extra variables in the
+// child's environment, such as the shared state file a runner would write.
+func runGeneratedSuiteEnv(t *gotest.T, name string, limit time.Duration, env []string, args ...string) childRun {
 	dir := gotestgen.ExportTestPkgDir(t.T(), name)
 	pkg := gotestgen.ExportMustTestPkg(t.T(), name)
 
-	source, _ := renderTestPkg(t.T(), pkg)
+	source, _ := renderTestPkg(t.T(), pkg, false)
 	gotest.NotContains(t, source, "sync.WaitGroup", "generated parallel harness must not gate cleanup on a WaitGroup")
-
-	harness := filepath.Join(dir, "gotest_psuite_test.go")
-	gotest.NoError(t, os.WriteFile(harness, []byte(source), 0o600))
 
 	// Compile and run as two steps. A combined `go test` would fold build time
 	// into the measurement even though -timeout only governs execution, and a
 	// compile error would be indistinguishable from a failing suite.
-	bin := filepath.Join(t.TempDir(), "suite.test")
-	if runtime.GOOS == "windows" {
-		bin += ".exe"
-	}
-	buildArgs := []string{"test", "-c", "-o", bin}
-	if raceEnabled {
-		buildArgs = append(buildArgs, "-race")
-	}
-	buildArgs = append(buildArgs, ".")
-
-	build := exec.Command("go", buildArgs...) //nolint:gosec // G204: go tool with test-controlled arguments
-	build.Dir = dir
-	build.Env = append(os.Environ(), "GOWORK=off")
-	buildOut, buildErr := build.CombinedOutput()
+	bin, buildOut, buildErr := buildHarness(dir, source)
 	gotest.NoError(t, buildErr, "compiling the generated harness failed:\n%s", buildOut)
 
 	ctx, cancel := context.WithTimeout(context.Background(), childWallClock)
 	defer cancel()
 
 	// -test.v keeps the suite's own stdout markers even when the child passes.
-	cmd := exec.CommandContext(ctx, bin, "-test.v", "-test.count=1", "-test.timeout="+limit.String()) //nolint:gosec // G204: freshly compiled test binary
+	cmd := exec.CommandContext(ctx, bin, append([]string{"-test.v", "-test.count=1", "-test.timeout=" + limit.String()}, args...)...) //nolint:gosec // G204: freshly compiled test binary
 	cmd.Dir = dir
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 
 	start := time.Now()
 	out, err := cmd.CombinedOutput()
@@ -104,6 +106,61 @@ func runGeneratedSuite(t *gotest.T, name string, timeout ...time.Duration) child
 
 	gotest.NoError(t, ctx.Err(), "child never exited on its own:\n%s", run.output)
 	return run
+}
+
+// harnessLocks serializes writing and compiling a test package's harness.
+// Parallel methods that run the same package share its directory, and
+// rewriting the file while another method compiles it hands the compiler an
+// empty file ("expected 'package', found 'EOF'").
+var harnessLocks sync.Map // dir -> *sync.Mutex
+
+// harnessBuilds holds each harness's compile, keyed by its directory and
+// source: every run of the same harness after the first reuses the binary.
+var harnessBuilds sync.Map // dir + source hash -> *harnessBuild
+
+type harnessBuild struct {
+	once sync.Once
+	bin  string
+	out  []byte
+	err  error
+}
+
+// buildHarness compiles the harness for dir once per source and returns the
+// binary, which lives beside the throwaway module's packages until TestMain
+// removes it.
+func buildHarness(dir, source string) (bin string, out []byte, err error) {
+	sum := sha256.Sum256([]byte(source))
+	key := dir + "\x00" + hex.EncodeToString(sum[:])
+	b, _ := harnessBuilds.LoadOrStore(key, &harnessBuild{})
+	build := b.(*harnessBuild)
+	build.once.Do(func() {
+		build.bin = filepath.Join(filepath.Dir(dir), ".bin", filepath.Base(dir)+"-"+hex.EncodeToString(sum[:6])+".test")
+		if runtime.GOOS == "windows" {
+			build.bin += ".exe"
+		}
+		args := []string{"test", "-c", "-o", build.bin}
+		if raceEnabled {
+			args = append(args, "-race")
+		}
+		build.out, build.err = writeAndBuild(dir, source, append(args, "."))
+	})
+	return build.bin, build.out, build.err
+}
+
+// writeAndBuild writes the harness into dir and compiles the package, holding
+// dir's lock for both.
+func writeAndBuild(dir, source string, buildArgs []string) ([]byte, error) {
+	mu, _ := harnessLocks.LoadOrStore(dir, &sync.Mutex{})
+	mu.(*sync.Mutex).Lock()
+	defer mu.(*sync.Mutex).Unlock()
+
+	if err := os.WriteFile(filepath.Join(dir, "gotest_psuite_test.go"), []byte(source), 0o600); err != nil {
+		return nil, err
+	}
+	build := exec.Command("go", buildArgs...) //nolint:gosec // G204: go tool with test-controlled arguments
+	build.Dir = dir
+	build.Env = append(os.Environ(), "GOWORK=off")
+	return build.CombinedOutput()
 }
 
 // assertNoDeadlock is the core regression assertion: the child must report its

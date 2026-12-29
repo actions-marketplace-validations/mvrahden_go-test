@@ -1,0 +1,14 @@
+Expect: ^FAIL .*conformance/cli CLIRunManifest .* / names the agent AI_AGENT names, and claude-code under CLAUDECODE=1 alone \(
+Clause: when a -json run is made under an agent → names the agent AI_AGENT names, and claude-code under CLAUDECODE=1 alone
+--- a/internal/agentenv/agentenv.go
++++ b/internal/agentenv/agentenv.go
+@@ -57,9 +57,6 @@
+ 		switch {
+ 		case v == "":
+ 		case r.Env == EnvAgent:
+-			if !Falsey(v) {
+-				return v, i
+-			}
+ 		case r.Value == "" || v == r.Value:
+ 			return v, i
+ 		}

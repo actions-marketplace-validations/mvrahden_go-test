@@ -1,7 +1,7 @@
 {
   "name": "gotest",
   "displayName": "Go - Test Suites",
-  "description": "Specification-driven test suites for Go — Spec View, Test Explorer, coverage, and debug integration",
+  "description": "Run and debug gotest suites, review changed checks and trace failing scenarios to Go tests in VS Code",
   "version": "0.1.0",
   "publisher": "mvrahden",
   "license": "MIT",
@@ -17,6 +17,7 @@
     "test",
     "testing",
     "suite",
+    "fuzzing",
     "bdd",
     "specification",
     "coverage",
@@ -69,6 +70,22 @@
         "title": "Go Test: Compare vs Baseline"
       },
       {
+        "command": "gotest.runFuzz",
+        "title": "Go Test: Fuzz Target"
+      },
+      {
+        "command": "gotest.debugFuzz",
+        "title": "Go Test: Debug Fuzz Seeds"
+      },
+      {
+        "command": "gotest.triageCrashers",
+        "title": "Go Test: Triage Fuzz Crashers"
+      },
+      {
+        "command": "gotest.promoteCrashers",
+        "title": "Go Test: Promote Fuzz Crashers"
+      },
+      {
         "command": "gotest.refreshTests",
         "title": "Go Test: Refresh"
       },
@@ -77,12 +94,40 @@
         "title": "Go Test: Show Focused Tests"
       },
       {
-        "command": "gotest.showSpecView",
-        "title": "Go Test: Show Spec View",
+        "command": "gotest.showNowView",
+        "title": "Go Test: Show Panel (Now)",
         "icon": {
-          "light": "static/spec-icon.svg",
-          "dark": "static/spec-icon.svg"
+          "light": "static/panel-icon.svg",
+          "dark": "static/panel-icon.svg"
         }
+      },
+      {
+        "command": "gotest.showSpecView",
+        "title": "Go Test: Show Panel (Now)"
+      },
+      {
+        "command": "gotest.showChangeView",
+        "title": "Go Test: Show Panel (Change)"
+      },
+      {
+        "command": "gotest.showScenariosView",
+        "title": "Go Test: Show Panel (Scenarios)"
+      },
+      {
+        "command": "gotest.showRunsView",
+        "title": "Go Test: Show Panel (Runs)"
+      },
+      {
+        "command": "gotest.showInPanel",
+        "title": "Go Test: Show in Panel"
+      },
+      {
+        "command": "gotest.runChanged",
+        "title": "Go Test: Run Changed Packages"
+      },
+      {
+        "command": "gotest.openEventsFile",
+        "title": "Go Test: Open Saved Test Results (go test -json)…"
       },
       {
         "command": "gotest.startWatch",
@@ -99,6 +144,10 @@
       {
         "command": "gotest.scaffoldTarget",
         "title": "Go Test: Scaffold Target"
+      },
+      {
+        "command": "gotest.toggleFocus",
+        "title": "Go Test: Toggle Focus"
       },
       {
         "command": "gotest.updateSnapshots",
@@ -119,12 +168,82 @@
         "command": "gotest.clearResults",
         "title": "Go Test: Clear Results",
         "icon": "$(clear-all)"
+      },
+      {
+        "command": "gotest.lintFixPackage",
+        "title": "Go Test: Fix lint findings in package"
+      },
+      {
+        "command": "gotest.lintWorkspace",
+        "title": "Go Test: Lint Workspace"
+      },
+      {
+        "command": "gotest.applyLintFix",
+        "title": "Go Test: Apply lint fix"
       }
     ],
     "menus": {
-      "editor/title": [
+      "commandPalette": [
+        {
+          "command": "gotest.applyLintFix",
+          "when": "false"
+        },
+        {
+          "command": "gotest.debugFuzz",
+          "when": "false"
+        },
+        {
+          "command": "gotest.debugTest",
+          "when": "false"
+        },
+        {
+          "command": "gotest.promoteCrashers",
+          "when": "false"
+        },
+        {
+          "command": "gotest.runBench",
+          "when": "false"
+        },
+        {
+          "command": "gotest.runBenchStable",
+          "when": "false"
+        },
+        {
+          "command": "gotest.runFile",
+          "when": "false"
+        },
+        {
+          "command": "gotest.runFuzz",
+          "when": "false"
+        },
+        {
+          "command": "gotest.runTest",
+          "when": "false"
+        },
+        {
+          "command": "gotest.scaffoldTarget",
+          "when": "false"
+        },
+        {
+          "command": "gotest.showInPanel",
+          "when": "false"
+        },
         {
           "command": "gotest.showSpecView",
+          "when": "false"
+        },
+        {
+          "command": "gotest.toggleFocus",
+          "when": "false"
+        },
+        {
+          "command": "gotest.triageCrashers",
+          "when": "false"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "gotest.showNowView",
           "when": "gotest.active",
           "group": "navigation"
         }
@@ -151,6 +270,11 @@
           "command": "gotest.copyTestResults",
           "when": "controllerId == gotest",
           "group": "inline"
+        },
+        {
+          "command": "gotest.showInPanel",
+          "when": "controllerId == gotest",
+          "group": "gotest@2"
         }
       ]
     },
@@ -161,13 +285,19 @@
           "type": "string",
           "default": "github.com/mvrahden/go-test/cmd/gotest",
           "scope": "resource",
-          "description": "Go module path for gotest CLI (used with 'go run')"
+          "description": "Package path of the gotest CLI ('go tool' when go.mod declares it, else 'go run' at the pinned version)"
         },
         "gotest.cliPath": {
           "type": "string",
           "default": "",
           "scope": "resource",
-          "description": "Override: path to a pre-installed gotest binary (bypasses 'go run')"
+          "description": "Override: path to a pre-installed gotest binary (bypasses go.mod resolution)"
+        },
+        "gotest.suggestToolDirective": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Offer once per folder to declare the pinned gotest CLI as a tool in go.mod"
         },
         "gotest.discoverOnSave": {
           "type": "boolean",
@@ -209,7 +339,7 @@
           "type": "number",
           "default": 60,
           "scope": "resource",
-          "description": "Seconds to wait for debug preparation (overlay generation + shared fixture setup) before timing out"
+          "description": "Seconds to wait while a debug session is prepared (generating the test code and starting shared fixtures) before giving up"
         },
         "gotest.buildTags": {
           "type": "string",
@@ -223,6 +353,12 @@
           "scope": "resource",
           "description": "Collect coverage data alongside normal test runs"
         },
+        "gotest.liveResults": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Show each test's result as it happens, in test runs, coverage runs and Run Changed Packages. When off, a suite's results appear together once the suite has finished"
+        },
         "gotest.coverTestOnlyPackages": {
           "type": "boolean",
           "default": false,
@@ -235,17 +371,29 @@
           "scope": "resource",
           "description": "Re-run package coverage when a .go file is saved (opt-in)"
         },
-        "gotest.specView.autoRefresh": {
+        "gotest.lintOnSave": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Run gotest lint on the package of a saved _test.go file and show its findings as diagnostics. Rules are configured in .gotest.yml."
+        },
+        "gotest.panel.autoRefresh": {
           "type": "boolean",
           "default": true,
           "scope": "window",
-          "description": "Auto-refresh spec view panel after test runs"
+          "description": "Render the panel's Now tab again after each test run"
         },
         "gotest.watch.autoRestart": {
           "type": "boolean",
           "default": true,
           "scope": "window",
           "description": "Auto-restart watch process on crash"
+        },
+        "gotest.fuzz.for": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Budget for fuzz sessions started from the Test Explorer's Fuzz profile, as a Go duration; empty uses the CLI's default of one minute"
         },
         "gotest.watch.scope": {
           "type": "string",
@@ -265,10 +413,42 @@
           "default": 360,
           "minimum": 10,
           "scope": "resource",
-          "description": "Seconds to wait after SIGTERM before sending SIGKILL to a cancelled process. Must outlast the CLI's own shutdown budget (5m30s), which covers container fixture teardown"
+          "description": "Seconds a cancelled run gets to clean up (AfterAll, fixtures, containers) before it is force-stopped. Keep it above 330: gotest itself allows a stopped run 5m30s to clean up"
         }
       }
-    }
+    },
+    "chatSkills": [
+      {
+        "path": "./skills/writing-gotest-tests/SKILL.md",
+        "when": "gotest.active"
+      }
+    ],
+    "languageModelTools": [
+      {
+        "name": "gotest_audit",
+        "displayName": "gotest Audit",
+        "toolReferenceName": "gotestAudit",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(checklist)",
+        "userDescription": "The audit of the working tree's test change against a base, as gotest audit writes it in Markdown",
+        "modelDescription": "Audits what the working tree changed in the Go test suites of the active gotest workspace folder against a git base, with `gotest audit --format=md`, and returns that Markdown document: behaviors added, removed, reworded, moved and changed; findings that weaken the test estate (removed tests, focus, exclusions, guards, budgets, suppressions, snapshots, assertions); and, as evidence, the verdicts of runs chosen in the editor or of a run this audit makes. Use it to review a test change before committing or merging. With run=true it runs the tests of the changed behaviors with coverage and also lists changed production lines no test executed; that is slower and asks the user to confirm. Without base it audits against the base chosen in the editor's Change view, by default the merge-base with the remote default branch. It does not change any file.",
+        "when": "gotest.active",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "base": {
+              "type": "string",
+              "description": "A git ref to audit against, such as origin/main or a commit; omit for the folder's chosen base"
+            },
+            "run": {
+              "type": "boolean",
+              "description": "Run the tests of the changed behaviors as evidence; asks the user first",
+              "default": false
+            }
+          }
+        }
+      }
+    ]
   },
   "scripts": {
     "compile": "node esbuild.config.mjs",
@@ -281,15 +461,15 @@
     "contract:check": "npm run contract:record && npm run contract:verify",
     "format": "prettier --write 'src/**/*.ts' 'test/**/*.ts' 'scripts/**/*.mjs' package.json",
     "format:check": "prettier --check 'src/**/*.ts' 'test/**/*.ts' 'scripts/**/*.mjs' package.json",
-    "vscode:prepublish": "node esbuild.config.mjs",
+    "vscode:prepublish": "node scripts/bundle-skill.mjs && node esbuild.config.mjs",
     "package": "vsce package"
   },
   "devDependencies": {
-    "@types/node": "^24.0.0",
-    "@types/vscode": "^1.123.0",
+    "@types/node": "^24.19.2",
+    "@types/vscode": "1.120.0",
     "esbuild": "^0.28.0",
-    "prettier": "^3.8.3",
+    "prettier": "^3.10.1",
     "typescript": "^7.0.2",
-    "vitest": "^4.1.5"
+    "vitest": "^5.1.1"
   }
 }

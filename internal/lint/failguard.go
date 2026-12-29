@@ -17,25 +17,14 @@ import (
 // failing assertion (both funnel through Errorf+FailNow), so the rewrite
 // preserves control flow: ||-chained conditions and else-if chains decompose
 // into sequential assertions, where halting on the first failure reproduces
-// the original short-circuit evaluation.
-func checkFailGuard(pass *analysis.Pass, insp *inspector.Inspector, cl *claims) {
+// the original short-circuit evaluation. On an Each row's T an assertion
+// goes on, so there only a guard the rewrite keeps as it is gets reported.
+func checkFailGuard(pass *analysis.Pass, insp *inspector.Inspector, cl *claims, rows map[types.Object]bool) {
 	// else-branch if-statements belong to their parent's chain and must never
 	// be reported standalone: replacing one would leave `else <expr>` behind.
 	// Preorder visits parents first, so marking suffices.
 	elseChild := map[*ast.IfStmt]bool{}
-
-	sourceCache := map[string][]byte{}
-	readSource := func(name string) []byte {
-		if content, ok := sourceCache[name]; ok {
-			return content
-		}
-		content, err := pass.ReadFile(name)
-		if err != nil {
-			content = nil
-		}
-		sourceCache[name] = content
-		return content
-	}
+	readSource := cachedSource(pass)
 
 	insp.Preorder([]ast.Node{(*ast.IfStmt)(nil)}, func(n ast.Node) {
 		ifStmt := n.(*ast.IfStmt)
@@ -55,6 +44,9 @@ func checkFailGuard(pass *analysis.Pass, insp *inspector.Inspector, cl *claims) 
 		if cl.anyWithin(ifStmt.Pos(), ifStmt.End()) {
 			return
 		}
+		if onEachRow(pass, rows, units) && !keptOnEachRow(units) {
+			return
+		}
 
 		var plans []failGuardPlan
 		fixable := !hasInit
@@ -69,7 +61,7 @@ func checkFailGuard(pass *analysis.Pass, insp *inspector.Inspector, cl *claims) 
 			for _, cond := range splitOr(u.cond) {
 				m, ok := mapBoolExpr(pass, cond, true)
 				if !ok {
-					m = conditionMapping{"False", []ast.Expr{cond}, "failure guard"}
+					m = conditionMapping{target: "False", args: []ast.Expr{cond}, desc: "failure guard"}
 				}
 				plans = append(plans, failGuardPlan{
 					m:       m,
@@ -81,8 +73,13 @@ func checkFailGuard(pass *analysis.Pass, insp *inspector.Inspector, cl *claims) 
 		}
 
 		var targets []string
-		for _, p := range plans {
+		noFix := ""
+		for i := range plans {
+			p := &plans[i]
 			targets = append(targets, p.m.target)
+			if noFix == "" {
+				noFix = p.m.noFix
+			}
 		}
 		targetList := strings.Join(targets, " + ")
 
@@ -99,7 +96,8 @@ func checkFailGuard(pass *analysis.Pass, insp *inspector.Inspector, cl *claims) 
 		// index/selector/deref expressions can panic exactly when the guard
 		// would not have fired (errs[0] guarded by len > 0) — so only
 		// trivially total args keep the autofix.
-		for _, p := range plans {
+		for i := range plans {
+			p := &plans[i]
 			if !msgArgsSafe(p.msgArgs) {
 				fixable = false
 			}
@@ -108,22 +106,29 @@ func checkFailGuard(pass *analysis.Pass, insp *inspector.Inspector, cl *claims) 
 		// A non-halting body makes the rewrite a semantic strengthening, not
 		// an equivalence — say so, and never offer a fix.
 		if weakLabel != "" {
-			report(pass, FailGuard, ifStmt.Pos(), "use %s instead of %s for %s — assertions halt where %s continues", targetList, from, desc, weakLabel)
+			report(pass, FailGuard, ifStmt, "use %s instead of %s for %s — assertions halt where %s continues", targetList, from, desc, weakLabel)
+			return
+		}
+		// A plan that is no equivalence of its guard withholds the fix for
+		// the whole chain and says why.
+		if noFix != "" {
+			report(pass, FailGuard, ifStmt, "use %s instead of %s for %s — %s", targetList, from, desc, noFix)
 			return
 		}
 		trailing, interior := spanComments(pass, ifStmt)
 		if !fixable || interior {
-			report(pass, FailGuard, ifStmt.Pos(), "use %s instead of %s for %s", targetList, from, desc)
+			report(pass, FailGuard, ifStmt, "use %s instead of %s for %s", targetList, from, desc)
 			return
 		}
 
 		indent := "\n" + sourceIndent(pass.Fset, readSource, ifStmt.Pos())
 		var lines []string
-		for _, p := range plans {
+		for i := range plans {
+			p := &plans[i]
 			lines = append(lines, renderAssertion(pass.Fset, p.qual, p.m.target, append([]ast.Expr{p.tArg}, p.m.args...), p.msgArgs))
 		}
 		lines[0] += trailing
-		reportWithFix(pass, FailGuard, ifStmt.Pos(),
+		reportWithFix(pass, FailGuard, ifStmt,
 			[]analysis.SuggestedFix{{
 				Message: fmt.Sprintf("use %s", targetList),
 				TextEdits: []analysis.TextEdit{{
@@ -217,6 +222,7 @@ func extractHaltingUnit(pass *analysis.Pass, body *ast.BlockStmt) *failGuardUnit
 			qual:    assertionQualifier(call.Fun),
 			label:   "Fail",
 			halting: true,
+			returns: hasReturn,
 		}
 	}
 
@@ -260,6 +266,22 @@ func extractHaltingUnit(pass *analysis.Pass, body *ast.BlockStmt) *failGuardUnit
 		unit.forceReport = true
 	}
 	return unit
+}
+
+// cachedSource reads a file of the pass once, nil when unreadable.
+func cachedSource(pass *analysis.Pass) func(string) []byte {
+	cache := map[string][]byte{}
+	return func(name string) []byte {
+		if content, ok := cache[name]; ok {
+			return content
+		}
+		content, err := passSource(pass, name)
+		if err != nil {
+			content = nil
+		}
+		cache[name] = content
+		return content
+	}
 }
 
 // spanComments partitions the comments inside the if-statement's span:
@@ -308,21 +330,17 @@ func sourceIndent(fset *token.FileSet, read func(string) []byte, pos token.Pos) 
 }
 
 func namedPtrType(t types.Type, pkgPath, name string) bool {
-	ptr, ok := t.(*types.Pointer)
+	ptr, ok := types.Unalias(t).(*types.Pointer)
 	if !ok {
 		return false
 	}
-	named, ok := ptr.Elem().(*types.Named)
-	if !ok {
-		return false
-	}
-	obj := named.Obj()
-	return obj.Name() == name && obj.Pkg() != nil && obj.Pkg().Path() == pkgPath
+	return namedType(ptr.Elem(), pkgPath, name)
 }
 
 // gotestQualifier resolves how the file containing pos refers to the gotest
-// package. ok is false when the file does not import it — there is nothing
-// to qualify a rewritten assertion with.
+// package. ok is false when the file does not import it, or when a local
+// declaration shadows the import's name at pos: there is nothing to qualify a
+// rewritten assertion with.
 func gotestQualifier(pass *analysis.Pass, pos token.Pos) (qual string, ok bool) {
 	file := fileContaining(pass, pos)
 	if file == nil {
@@ -332,15 +350,34 @@ func gotestQualifier(pass *analysis.Pass, pos token.Pos) (qual string, ok bool) 
 		if strings.Trim(imp.Path.Value, `"`) != gotestImportPath {
 			continue
 		}
+		name := "gotest"
 		if imp.Name != nil {
 			if imp.Name.Name == "." {
 				return "", true
 			}
-			return imp.Name.Name + ".", true
+			name = imp.Name.Name
 		}
-		return "gotest.", true
+		if !namesGotest(pass, file, name, pos) {
+			continue
+		}
+		return name + ".", true
 	}
 	return "", false
+}
+
+// namesGotest reports whether name, written at pos in file, resolves to the
+// gotest import.
+func namesGotest(pass *analysis.Pass, file *ast.File, name string, pos token.Pos) bool {
+	scope := pass.TypesInfo.Scopes[file]
+	if scope == nil {
+		return false
+	}
+	if inner := scope.Innermost(pos); inner != nil {
+		scope = inner
+	}
+	_, obj := scope.LookupParent(name, pos)
+	pkgName, ok := obj.(*types.PkgName)
+	return ok && pkgName.Imported().Path() == gotestImportPath
 }
 
 // splitOr flattens a top-level chain of || operands.

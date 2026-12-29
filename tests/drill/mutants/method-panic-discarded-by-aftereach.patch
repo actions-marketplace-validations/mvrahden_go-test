@@ -1,0 +1,16 @@
+Expect: hookpanics: the test method's panic was not reported
+Judge: ./tests/canary CanaryTestSuite/TestAPanicAheadOfAFailingAfterEachIsReported
+Clause: when a test method's BeforeEach panics and its AfterEach fails a fatal assertion → the test fails with the panic reported, and its AfterEach still runs
+--- a/pkg/gotestruntime/harness.go
++++ b/pkg/gotestruntime/harness.go
+@@ -187,9 +187,7 @@
+ // the user's line it happened at and carries no stack: the process's own
+ // traceback still shows it.
+ func AfterEach(after func()) {
+-	if p := carry.InPlace(recover(), "the test method, ahead of its AfterEach", panicSite); p != nil {
+-		defer panic(p)
+-	}
++	_ = carry.InPlace
+ 	enterPhase("AfterEach ")
+ 	after()
+ }

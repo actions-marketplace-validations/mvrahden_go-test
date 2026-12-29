@@ -2,14 +2,11 @@ package gotestrunner
 
 import (
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
-	"time"
 
 	"github.com/mvrahden/go-test/internal/about"
 	"github.com/mvrahden/go-test/internal/gotestgen"
@@ -17,124 +14,103 @@ import (
 )
 
 type OverlayResult struct {
-	CacheDir       string
-	WorkDir        string
-	OverlayFlag    string
-	SharedFixtures []gotestgen.SharedFixtureInfo
-	SuitePackages  []string
+	// OverlayDir holds the run's overlay.json and the generated files it
+	// names, inside WorkDir: no other run shares or removes it.
+	OverlayDir string
+	WorkDir    string
+	// BinaryCacheRoot is the cache root the run's test binaries link under
+	// (see binaryCacheDir); empty under --no-cache or without a usable root.
+	BinaryCacheRoot string
+	OverlayFlag     string
+	SharedFixtures  []gotestgen.SharedFixtureInfo
+	SuitePackages   []string
 	// BrokenPackages are pattern-matched packages that failed to load. The
 	// pipeline books each one as a failed package so the run cannot report
 	// success while some of its packages never became runnable.
-	BrokenPackages                 []gotestgen.BrokenPackage
-	NoSuitePackages                []string
-	StdlibTestsByPkg               map[string]int // stdlib func TestX counts per package — gotest reports but does not run them
-	SuitesByPkg                    map[string][]string
-	ExclusiveSuitesByPkg           map[string]map[string]bool
-	BenchesByPkg                   map[string][]string
-	DirsByPkg                      map[string]string
-	SkippedSuitesByPkg             map[string][]string
-	FixtureDepSuites               map[string]map[string]bool
-	SuiteRequiredSharedFixtureKeys map[string]map[string][]string
+	BrokenPackages  []gotestgen.BrokenPackage
+	NoSuitePackages []string
+	// groups is the run's --group and --skip-group selection.
+	groups groupSelection
+	// Declared are the units the packages declare, which the census holds a
+	// green run to.
+	Declared DeclaredUnits
+	// Plan is every static fact the run reads about the packages' suites.
+	Plan *RunPlan
 }
 
-func GenerateOverlay(loaded []*gotestgen.LoadResult, broken []gotestgen.BrokenPackage, debug bool, noCache bool) (*OverlayResult, func(), error) {
-	allResults, allSharedFixtures, err := gotestgen.GenerateFromLoaded(loaded)
+// plan is the overlay's plan; an overlay built without one has an empty plan.
+func (o *OverlayResult) plan() *RunPlan {
+	if o.Plan != nil {
+		return o.Plan
+	}
+	return &RunPlan{}
+}
+
+func GenerateOverlay(loaded []*gotestgen.LoadResult, broken []gotestgen.BrokenPackage, debug bool, noCache bool, harvestSeeds bool) (*OverlayResult, func(), error) {
+	allResults, allSharedFixtures, err := gotestgen.GenerateFromLoadedOpts(loaded, harvestSeeds)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	CleanStaleOverlays()
 
-	cacheDir, cached, err := writeOverlayCached(allResults, noCache)
-	if err != nil {
-		return nil, nil, err
+	binaryCacheRoot := ""
+	if !noCache {
+		if root, err := cacheRoot(); err == nil {
+			binaryCacheRoot = root
+		}
 	}
 
-	workDir, err := os.MkdirTemp("", "gotest-work-*")
+	workDir, err := os.MkdirTemp(workDirParent(), "gotest-work-*")
+	if err == nil {
+		// The sweep of a later run removes the work dir of a run that died.
+		err = writePIDFile(workDir)
+	}
 	if err != nil {
-		if !cached {
-			os.RemoveAll(cacheDir)
+		if workDir != "" {
+			os.RemoveAll(workDir)
 		}
 		return nil, nil, fmt.Errorf("create work dir: %w", err)
 	}
-
-	cleanup := func() {
+	overlayDir := filepath.Join(workDir, "overlay")
+	if err := writeOverlayFiles(overlayDir, allResults); err != nil {
 		os.RemoveAll(workDir)
-		if !cached {
-			os.RemoveAll(cacheDir)
-		}
+		return nil, nil, err
 	}
+
+	cleanup := func() { os.RemoveAll(workDir) }
 	if debug {
-		fmt.Fprintf(os.Stderr, "DEBUG: overlay dir: %s (cached=%v)\nDEBUG: work dir: %s\n", cacheDir, cached, workDir)
+		// Kept for inspection: the sweep leaves a marked dir alone.
+		_ = markKept(workDir)
+		fmt.Fprintf(os.Stderr, "DEBUG: overlay dir: %s\nDEBUG: work dir: %s\nDEBUG: binary cache root: %q\n", overlayDir, workDir, binaryCacheRoot)
 		cleanup = func() {}
 	}
 
 	var suitePkgs []string
 	var noSuitePkgs []string
-	stdlibByPkg := map[string]int{}
-	suitesByPkg := map[string][]string{}
-	benchesByPkg := map[string][]string{}
-	dirsByPkg := map[string]string{}
-	skippedSuitesByPkg := map[string][]string{}
-	exclusiveSuitesByPkg := map[string]map[string]bool{}
-	fixtureDepSuites := map[string]map[string]bool{}
-	suiteReqKeys := map[string]map[string][]string{}
+	var declared DeclaredUnits
 	for _, r := range allResults {
+		declared.Tests = appendCases(declared.Tests, r.PkgPath, r.TestCases)
+		declared.Fuzz = appendCases(declared.Fuzz, r.PkgPath, r.FuzzCases)
+		declared.Benchmarks = appendCases(declared.Benchmarks, r.PkgPath, r.BenchCases)
 		if len(r.PTest) > 0 || len(r.PXTest) > 0 {
 			suitePkgs = append(suitePkgs, r.PkgPath)
 		} else {
 			noSuitePkgs = append(noSuitePkgs, r.PkgPath)
 		}
-		if r.StdlibTestCount > 0 {
-			stdlibByPkg[r.PkgPath] = r.StdlibTestCount
-		}
-		if len(r.SuiteNames) > 0 {
-			suitesByPkg[r.PkgPath] = r.SuiteNames
-		}
-		if len(r.BenchSuiteNames) > 0 {
-			benchesByPkg[r.PkgPath] = r.BenchSuiteNames
-		}
-		if r.AbsPath != "" {
-			dirsByPkg[r.PkgPath] = r.AbsPath
-		}
-		if len(r.SkippedSuiteNames) > 0 {
-			skippedSuitesByPkg[r.PkgPath] = r.SkippedSuiteNames
-		}
-		if len(r.ExclusiveSuiteNames) > 0 {
-			ex := make(map[string]bool, len(r.ExclusiveSuiteNames))
-			for _, name := range r.ExclusiveSuiteNames {
-				ex[name] = true
-			}
-			exclusiveSuitesByPkg[r.PkgPath] = ex
-		}
-		if len(r.FixtureDepSuites) > 0 {
-			s := make(map[string]bool, len(r.FixtureDepSuites))
-			for _, fn := range r.FixtureDepSuites {
-				s[fn] = true
-			}
-			fixtureDepSuites[r.PkgPath] = s
-		}
-		if len(r.SuiteRequiredSharedFixtureKeys) > 0 {
-			suiteReqKeys[r.PkgPath] = r.SuiteRequiredSharedFixtureKeys
-		}
 	}
 
 	return &OverlayResult{
-		CacheDir:                       cacheDir,
-		WorkDir:                        workDir,
-		OverlayFlag:                    "-overlay=" + filepath.Join(cacheDir, "overlay.json"),
-		SharedFixtures:                 allSharedFixtures,
-		SuitePackages:                  suitePkgs,
-		BrokenPackages:                 broken,
-		NoSuitePackages:                noSuitePkgs,
-		StdlibTestsByPkg:               stdlibByPkg,
-		SuitesByPkg:                    suitesByPkg,
-		ExclusiveSuitesByPkg:           exclusiveSuitesByPkg,
-		BenchesByPkg:                   benchesByPkg,
-		DirsByPkg:                      dirsByPkg,
-		SkippedSuitesByPkg:             skippedSuitesByPkg,
-		FixtureDepSuites:               fixtureDepSuites,
-		SuiteRequiredSharedFixtureKeys: suiteReqKeys,
+		OverlayDir:      overlayDir,
+		BinaryCacheRoot: binaryCacheRoot,
+		WorkDir:         workDir,
+		OverlayFlag:     "-overlay=" + filepath.Join(overlayDir, "overlay.json"),
+		SharedFixtures:  allSharedFixtures,
+		SuitePackages:   suitePkgs,
+		BrokenPackages:  broken,
+		NoSuitePackages: noSuitePkgs,
+		Declared:        declared,
+		Plan:            planRun(allResults),
 	}, cleanup, nil
 }
 
@@ -142,54 +118,17 @@ type overlayJSON struct {
 	Replace map[string]string `json:"Replace"`
 }
 
-// writeOverlayCached attempts to write the overlay to a content-addressable
-// cache directory. On cache hit it returns the existing directory. On failure
-// to resolve or write to the cache, it falls back to a temporary directory.
-// The returned bool indicates whether the directory is cached (true) or
-// ephemeral (false).
-func writeOverlayCached(results gotestgen.GenerateResults, noCache bool) (string, bool, error) {
-	if !noCache {
-		root, err := cacheRoot()
-		if err == nil {
-			dir, err := writeToCacheDir(root, results)
-			if err == nil {
-				return dir, true, nil
-			}
-		}
-	}
-
-	dir, err := writeToTmpDir(results)
-	if err != nil {
-		return "", false, err
-	}
-	return dir, false, nil
+// workDirParent is the dir a run makes its work dir in: GOTMPDIR when set,
+// as the go command does, for a system temp dir mounted noexec; otherwise
+// empty, which names the system temp dir.
+func workDirParent() string {
+	return os.Getenv("GOTMPDIR")
 }
 
-// WriteOverlay writes overlay files to a temporary directory (legacy behaviour).
-// Exported for backward compatibility with tests.
+// WriteOverlay writes overlay files to a stamped temporary directory of their
+// own, for tests that need an overlay without a run.
 func WriteOverlay(results gotestgen.GenerateResults) (string, error) {
 	return writeToTmpDir(results)
-}
-
-func writeToCacheDir(root string, results gotestgen.GenerateResults) (string, error) {
-	hash := overlayContentHash(results)
-	dir := filepath.Join(root, "overlays", hash)
-
-	if _, err := os.Stat(filepath.Join(dir, "overlay.json")); err == nil {
-		now := time.Now()
-		_ = os.Chtimes(dir, now, now)
-		return dir, nil
-	}
-
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return "", fmt.Errorf("create cache dir: %w", err)
-	}
-
-	if err := writeOverlayFiles(dir, results); err != nil {
-		os.RemoveAll(dir)
-		return "", err
-	}
-	return dir, nil
 }
 
 func writeToTmpDir(results gotestgen.GenerateResults) (string, error) {
@@ -204,7 +143,7 @@ func writeToTmpDir(results gotestgen.GenerateResults) (string, error) {
 		return "", fmt.Errorf("create overlay dir: %w", err)
 	}
 
-	if err := os.WriteFile(filepath.Join(tmpDir, ".pid"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+	if err := writePIDFile(tmpDir); err != nil {
 		os.RemoveAll(tmpDir)
 		return "", fmt.Errorf("write pid file: %w", err)
 	}
@@ -216,8 +155,16 @@ func writeToTmpDir(results gotestgen.GenerateResults) (string, error) {
 	return tmpDir, nil
 }
 
+// markKept marks dir for the sweep to leave alone.
+func markKept(dir string) error {
+	return os.WriteFile(filepath.Join(dir, keepFile), nil, 0o600)
+}
+
 func writeOverlayFiles(dir string, results gotestgen.GenerateResults) error {
 	overlay := overlayJSON{Replace: map[string]string{}}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create overlay dir: %w", err)
+	}
 
 	for i, result := range results {
 		subDir := filepath.Join(dir, strconv.Itoa(i))
@@ -239,46 +186,63 @@ func writeOverlayFiles(dir string, results gotestgen.GenerateResults) error {
 			}
 			overlay.Replace[filepath.Join(result.AbsPath, about.PXSuite)] = dst
 		}
+		for _, st := range staleStubs(result) {
+			dst := filepath.Join(subDir, "stub-"+st.name)
+			if err := os.WriteFile(dst, st.src, 0600); err != nil {
+				return fmt.Errorf("write overlay stub: %w", err)
+			}
+			overlay.Replace[filepath.Join(result.AbsPath, st.name)] = dst
+		}
 	}
 
+	mutants, err := mutantOverlay()
+	if err != nil {
+		return err
+	}
+	for name, file := range mutants {
+		if _, ok := overlay.Replace[name]; !ok {
+			overlay.Replace[name] = file
+		}
+	}
 	data, err := json.Marshal(overlay)
 	if err != nil {
 		return fmt.Errorf("marshal overlay json: %w", err)
 	}
-	// Write overlay.json last — its presence signals a complete, valid entry.
+	// Written last: the files it names are all in place by then.
 	if err := os.WriteFile(filepath.Join(dir, "overlay.json"), data, 0600); err != nil {
 		return fmt.Errorf("write overlay json: %w", err)
 	}
 	return nil
 }
 
-// overlayContentHash computes a deterministic SHA-256 hash over the generated
-// overlay content. The hash covers AbsPath and file content for each result,
-// sorted by AbsPath for stability.
-func overlayContentHash(results gotestgen.GenerateResults) string {
-	type entry struct {
-		absPath string
-		ptest   []byte
-		pxtest  []byte
-	}
-	entries := make([]entry, len(results))
-	for i, r := range results {
-		entries[i] = entry{absPath: r.AbsPath, ptest: r.PTest, pxtest: r.PXTest}
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].absPath < entries[j].absPath
-	})
+// stub is a generated file on disk and the package clause that stands in
+// for it.
+type stub struct {
+	name string
+	src  []byte
+}
 
-	h := sha256.New()
-	for _, e := range entries {
-		h.Write([]byte(e.absPath))
-		h.Write([]byte{0})
-		h.Write(e.ptest)
-		h.Write([]byte{0})
-		h.Write(e.pxtest)
-		h.Write([]byte{0})
+// staleStubs are the generated files on disk in result's directory that the
+// overlay does not regenerate: a run compiles each as its package clause, so
+// one left by an earlier generate is never compiled.
+func staleStubs(result *gotestgen.GenerateResult) []stub {
+	if result.AbsPath == "" {
+		return nil
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	var stubs []stub
+	for _, name := range about.GeneratedFileNames {
+		if (name == about.PSuite && len(result.PTest) > 0) || (name == about.PXSuite && len(result.PXTest) > 0) {
+			continue
+		}
+		src, err := os.ReadFile(filepath.Join(result.AbsPath, name))
+		if err != nil {
+			continue
+		}
+		if s := about.PackageStub(src); s != nil {
+			stubs = append(stubs, stub{name: name, src: s})
+		}
+	}
+	return stubs
 }
 
 // cacheRoot returns the gotest cache directory, respecting the GOTEST_CACHE_DIR

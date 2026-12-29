@@ -1,0 +1,13 @@
+Expect: ^FAIL .*conformance/scenarios ScenariosBinding / BindingByText / when a scenario's WHEN text labels no group, or a THEN text labels no behavior under it / lists the scenario as unbound, naming the clause that no group or no behavior states \(
+Clause: when a scenario's WHEN text labels no group, or a THEN text labels no behavior under it → lists the scenario as unbound, naming the clause that no group or no behavior states
+--- a/internal/gotestscenarios/bind.go
++++ b/internal/gotestscenarios/bind.go
+@@ -257,7 +257,7 @@
+ 		case sc.Problem != "" || len(sc.Whens) == 0:
+ 			c.Status = StatusUnbound
+ 		case len(c.its) == 0:
+-			c.Status = StatusUnbound
++			c.Status = StatusBound
+ 		case len(c.its) > 1 || c.shared:
+ 			c.Status = StatusAmbiguous
+ 		case !evidence:

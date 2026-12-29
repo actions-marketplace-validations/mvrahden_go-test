@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type colors struct {
@@ -24,15 +27,49 @@ var ansiColors = colors{
 var noColors = colors{}
 
 type renderConfig struct {
+	suites          []SuiteScope
 	color           bool
 	coverage        *CoverageReport
 	elapsed         time.Duration
 	withoutVerdicts bool
 	benchDeltas     []BenchDelta
+	benchEnvWarning string
 	benchGate       *BenchGate
+	groups          []GroupRun
+	notes           []string
+	hidden          map[Status]bool
+	match           string
+	only            *onlyView
+	packageStats    bool
+	module          string
+	provenance      Provenance
+	width           int
+	run             *RunInfo
 }
 
 type RenderOption func(*renderConfig)
+
+// GroupRun is what a named ExclusiveGroup took in a run: its suites and the
+// wall time from its first suite's start to its last suite's end.
+type GroupRun struct {
+	Name   string
+	Suites int
+	Wall   time.Duration
+}
+
+// WithGroups adds one line per named group to a summary.
+func WithGroups(groups []GroupRun) RenderOption {
+	return func(c *renderConfig) { c.groups = groups }
+}
+
+// groupLine is a group's summary line: "group e2e: 6 suites, 1m12s, run apart".
+func groupLine(g GroupRun) string {
+	unit := "suites"
+	if g.Suites == 1 {
+		unit = "suite"
+	}
+	return fmt.Sprintf("group %s: %d %s, %s, run apart", g.Name, g.Suites, unit, formatDuration(g.Wall))
+}
 
 func WithNoColor() RenderOption {
 	return func(c *renderConfig) { c.color = false }
@@ -67,6 +104,25 @@ type BenchDelta struct {
 	OldNs, NewNs  float64
 	PercentChange float64
 	Significant   bool
+	// InsufficientSample says a side had fewer samples than a significance
+	// test needs, so Significant is a ±20% rule of thumb.
+	InsufficientSample bool
+}
+
+// heuristicMark follows a delta row whose significance is a rule of thumb.
+const heuristicMark = "(n<4, ±20% heuristic)"
+
+// deltaMarks renders what follows a delta row's percentage: the regression
+// warning and the heuristic mark, in that order.
+func deltaMarks(d BenchDelta) string { //nolint:gocritic // hugeParam: stable API
+	marks := ""
+	if d.Significant && d.PercentChange > 0 {
+		marks += " ⚠"
+	}
+	if d.InsufficientSample {
+		marks += " " + heuristicMark
+	}
+	return marks
 }
 
 // WithBenchDeltas attaches a benchmark old-vs-new comparison table to be
@@ -85,6 +141,13 @@ type BenchGate struct {
 	Breached     bool
 }
 
+// WithBenchEnvWarning attaches the one-line warning that the baseline came
+// from another toolchain or platform to RenderMarkdownBenchSummary. An empty
+// string renders nothing. The terminal says this on stderr, as the gate does.
+func WithBenchEnvWarning(note string) RenderOption {
+	return func(c *renderConfig) { c.benchEnvWarning = note }
+}
+
 // WithBenchGate attaches a gate verdict to RenderMarkdownBenchSummary.
 // nil renders no verdict: no gate was set.
 func WithBenchGate(gate *BenchGate) RenderOption {
@@ -96,42 +159,158 @@ func RenderTerminal(w io.Writer, packages []*Package, opts ...RenderOption) {
 	for _, o := range opts {
 		o(&cfg)
 	}
+	packages, _ = cfg.narrow(packages)
 	c := ansiColors
 	if !cfg.color {
 		c = noColors
 	}
 
-	multiPkg := len(packages) > 1
-
-	for i, pkg := range packages {
-		if multiPkg {
-			if i > 0 {
-				fmt.Fprintln(w)
-			}
-			fmt.Fprintf(w, "%s=== %s ===%s\n", c.dim, pkg.Path, c.reset)
+	printed := 0
+	for _, pkg := range packages {
+		if !cfg.packageShown(pkg) {
+			continue
+		}
+		if printed > 0 {
 			fmt.Fprintln(w)
 		}
-		for _, node := range pkg.Nodes {
-			renderNode(w, node, 0, &c, cfg.withoutVerdicts)
+		printed++
+		name, _ := cfg.packageName(pkg)
+		own := !cfg.withoutVerdicts && PkgFailedOnItsOwn(pkg) && !cfg.hidden[StatusFail]
+		heading := name
+		if own {
+			heading += " — FAILED"
+		}
+		if pkg.Freshness == FreshStale {
+			heading += " — " + StaleMark
+		}
+		if !cfg.withoutVerdicts {
+			if counts := countsPhrase(CollectStats([]*Package{pkg})); counts != "" {
+				heading += " — " + counts
+			}
+		}
+		lines := wrapLabel(heading, 8, 8, cfg.width) // room for "=== " and " ==="
+		for i, l := range lines {
+			lead, end := "    ", ""
+			if i == 0 {
+				lead = "=== "
+			}
+			if i == len(lines)-1 {
+				end = " ==="
+			}
+			fmt.Fprintf(w, "%s%s%s%s%s\n", c.dim, lead, l, end, c.reset)
+		}
+		fmt.Fprintln(w)
+		for _, node := range cfg.visible(pkg.Nodes) {
+			renderNode(w, node, 0, &c, &cfg)
 		}
 		// A verdict that sits on the package itself — a build failure, a death
 		// outside any test — has no node to render it; it must still show
 		// beside its diagnostics, or the spec reads green next to a red exit.
-		if PkgFailedOnItsOwn(pkg) {
+		if own {
 			icon, clr := statusIcon(StatusFail, &c)
 			fmt.Fprintf(w, "%s%s%s %sFAIL%s\n", clr, icon, c.reset, c.bold+c.red, c.reset)
-			lines := filterOutput(pkg.Output)
-			if len(lines) == 0 {
-				lines = []string{noDiagnosticNote}
-			}
-			renderErrorOutput(w, lines, 1, &c)
+			renderErrorOutput(w, diagnostic(pkg.Output), 1, &c)
 		}
 	}
 
 	renderBenchDeltaTable(w, cfg.benchDeltas, c)
+	RenderSuiteScopes(w, cfg.visibleScopes(packages), false)
+	renderReuse(w, packages, false)
+	if !cfg.withoutVerdicts {
+		renderAttention(w, attention(packages, &cfg), &c, &cfg)
+	}
+	if line := provenanceLine(packages, &cfg); line != "" {
+		fmt.Fprintln(w)
+		for _, l := range wrapLabel(line, 0, 0, cfg.width) {
+			fmt.Fprintf(w, "%s%s%s\n", c.dim, l, c.reset)
+		}
+	}
 	fmt.Fprintln(w)
-	stats := CollectStats(packages)
+	stats := cfg.stats(packages)
 	renderSummary(w, stats, c)
+}
+
+// renderAttention lists the failures and the rows not run after the packages:
+// each row's path under its mark, a failure's message beneath it.
+func renderAttention(w io.Writer, rows []attentionRow, c *colors, cfg *renderConfig) {
+	if len(rows) == 0 {
+		return
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "%sNeeds attention%s\n", c.bold, c.reset)
+	for _, r := range rows {
+		icon, clr := statusIcon(r.Status, c)
+		var tail []tailPart
+		if r.Status == StatusPass {
+			tail = []tailPart{{" — " + vacuousMark, c.yellow}}
+		}
+		writeRow(w, &rowLine{lead: clr + icon + c.reset + " ", leadWidth: 2, text: strings.Join(r.Path, " › "), tail: tail}, c, cfg)
+		renderErrorOutput(w, r.Output, 1, c)
+	}
+}
+
+// assertionTail is what a leaf's row says about its assertions, if any.
+func assertionTail(n *Node, c *colors) []tailPart {
+	am := assertionMark(n)
+	switch {
+	case am == "":
+		return nil
+	case n.Vacuous():
+		return []tailPart{{" — " + am, c.yellow}}
+	}
+	return []tailPart{{" — " + am, c.dim}}
+}
+
+// tailPart is text that follows a row's label, with its color.
+type tailPart struct{ text, color string }
+
+// rowLine is one row: an optional lead (a mark), a label, and what follows it.
+type rowLine struct {
+	indent    int
+	lead      string // as written, with color
+	leadWidth int    // its visible columns
+	text      string // the label, plain
+	style     string // color of the label
+	tail      []tailPart
+}
+
+// writeRow writes a row, its label wrapped at the configured width with the
+// lines after the first under the label's start. The tail follows the last
+// line, or takes a line of its own when it does not fit there.
+func writeRow(w io.Writer, r *rowLine, c *colors, cfg *renderConfig) {
+	hang := r.indent + max(r.leadWidth, 2)
+	lines := wrapLabel(r.text, r.indent+r.leadWidth, hang, cfg.width)
+	tail, plainTail, tailWidth := "", "", 0
+	for _, p := range r.tail {
+		plainTail += p.text
+		tail += p.color + p.text
+		if p.color != "" {
+			tail += c.reset
+		}
+		tailWidth += utf8.RuneCountInString(p.text)
+	}
+	for i, l := range lines {
+		pad := strings.Repeat(" ", hang)
+		if i == 0 {
+			pad = strings.Repeat(" ", r.indent) + r.lead
+		}
+		styled := l
+		if r.style != "" {
+			styled = r.style + l + c.reset
+		}
+		fmt.Fprint(w, pad, styled)
+		if i == len(lines)-1 && tail != "" {
+			if cfg.width > 0 && hang+utf8.RuneCountInString(l)+tailWidth > cfg.width {
+				// It takes lines of its own, wrapped like the label.
+				for _, tl := range wrapLabel(strings.TrimSpace(plainTail), hang, hang, cfg.width) {
+					fmt.Fprintf(w, "\n%s%s", strings.Repeat(" ", hang), tl)
+				}
+			} else {
+				fmt.Fprint(w, tail)
+			}
+		}
+		fmt.Fprintln(w)
+	}
 }
 
 // bareSuffix annotates a node in a tree that has not run. Exclusion is a
@@ -150,40 +329,75 @@ func bareSuffix(n *Node) string {
 	return suffix
 }
 
-func renderNode(w io.Writer, n *Node, depth int, c *colors, bare bool) {
-	indent := strings.Repeat("  ", depth)
-	isLeaf := len(n.Children) == 0
+func renderNode(w io.Writer, n *Node, depth int, c *colors, cfg *renderConfig) {
+	bare := cfg.withoutVerdicts
+	indent := 2 * depth
+	children := cfg.visible(n.Children)
+	isLeaf := len(children) == 0
+
+	mark := func(s Status) (string, int) {
+		icon, clr := statusIcon(s, c)
+		return clr + icon + c.reset + " ", 2
+	}
+	duration := func() []tailPart {
+		if showsDuration(n) {
+			return []tailPart{{" (" + formatDuration(EffectiveDuration(n)) + ")", c.dim}}
+		}
+		return nil
+	}
+
+	// A node without a verdict, declared and not reported or started and
+	// never ended, took no time it can show; it says so instead.
+	unrun := noVerdict(n) && !bare && (n.NotRun || n.Kind != KindBenchmark)
+	if unrun && isLeaf {
+		lead, lw := mark(StatusNone)
+		writeRow(w, &rowLine{indent: indent, lead: lead, leadWidth: lw, text: n.Display,
+			tail: []tailPart{{" — NOT RUN", c.dim}}}, c, cfg)
+		return
+	}
+
+	// A passing fuzz target reads as one line: its seeds are evidence, not
+	// behaviors. A failing one opens up so the offending entry is named.
+	if !unrun && n.Kind == KindFuzz && !anyDescendantFailed(n) && !bare {
+		lead, lw := mark(n.Status)
+		tail := append([]tailPart{{fmt.Sprintf("  %d seeds", len(n.Children)), ""}}, duration()...)
+		writeRow(w, &rowLine{indent: indent, lead: lead, leadWidth: lw, text: n.Display, tail: tail}, c, cfg)
+		return
+	}
 
 	if isLeaf {
-		icon, clr := statusIcon(n.Status, c)
-
 		if n.Kind == KindBenchmark && n.Iterations > 0 {
-			fmt.Fprintf(w, "%s%s%s%s %s  %s ns/op · %d B/op · %d allocs/op%s\n",
-				indent, clr, icon, c.reset,
-				n.Display, formatNs(n.NsPerOp), n.BytesPerOp, n.AllocsPerOp, c.reset)
-
+			lead, _ := mark(n.Status)
+			fmt.Fprintf(w, "%s%s%s  %s ns/op · %d B/op · %d allocs/op%s%s\n",
+				strings.Repeat(" ", indent), lead, n.Display, formatNs(n.NsPerOp), n.BytesPerOp, n.AllocsPerOp, formatMetrics(n.Metrics), c.reset)
 			if n.Status == StatusFail {
 				renderErrorOutput(w, n.Output, depth+2, c)
 			}
 			return
 		}
 
-		dur := formatDuration(EffectiveDuration(n))
-
-		suffix := ""
-		if n.Excluded || n.Status == StatusSkip {
-			suffix = " — SKIPPED"
-		}
-
 		if bare {
-			fmt.Fprintf(w, "%s%s%s\n", indent, n.Display, bareSuffix(n))
+			writeRow(w, &rowLine{indent: indent, text: n.Display, tail: []tailPart{{bareSuffix(n), ""}}}, c, cfg)
 			return
 		}
 
-		fmt.Fprintf(w, "%s%s%s%s %s%s %s(%s)%s\n",
-			indent, clr, icon, c.reset,
-			n.Display, suffix,
-			c.dim, dur, c.reset)
+		var tail []tailPart
+		if n.External {
+			tail = append(tail, tailPart{" — EXTERNAL", c.dim})
+		}
+		if mark := runMark(n); mark != "" {
+			tail = append(tail, tailPart{" — " + mark, ""})
+		}
+		if n.Excluded || n.Status == StatusSkip {
+			skipped := " — SKIPPED"
+			if reason := skipReason(n); reason != "" {
+				skipped += ": " + reason
+			}
+			tail = append(tail, tailPart{skipped, ""})
+		}
+		tail = append(tail, assertionTail(n, c)...)
+		lead, lw := mark(n.Status)
+		writeRow(w, &rowLine{indent: indent, lead: lead, leadWidth: lw, text: n.Display, tail: append(tail, duration()...)}, c, cfg)
 
 		if n.Status == StatusFail {
 			renderErrorOutput(w, n.Output, depth+2, c)
@@ -191,27 +405,26 @@ func renderNode(w io.Writer, n *Node, depth int, c *colors, bare bool) {
 		return
 	}
 
-	label := n.Display
-	if n.Kind == KindSuite || n.Kind == KindFixture || n.Kind == KindMethod || n.Kind == KindTest || n.Kind == KindBenchmark {
-		label = c.bold + label + c.reset
-	}
-
-	suffix := ""
+	row := rowLine{indent: indent, text: n.Display, style: branchStyle(n, c)}
 	if n.External {
-		suffix = fmt.Sprintf(" %s— EXTERNAL%s", c.dim, c.reset)
+		row.tail = append(row.tail, tailPart{" — EXTERNAL", c.dim})
+	}
+	if mark := runMark(n); mark != "" {
+		row.tail = append(row.tail, tailPart{" — " + mark, c.dim})
 	}
 	if n.Focused {
-		suffix = fmt.Sprintf(" %s— FOCUSED%s", c.yellow, c.reset)
+		row.tail = append(row.tail, tailPart{" — FOCUSED", c.yellow})
 	} else if n.Excluded {
-		suffix = fmt.Sprintf(" %s— SKIPPED%s", c.yellow, c.reset)
+		row.tail = append(row.tail, tailPart{" — SKIPPED", c.yellow})
 	}
 
 	if bare {
 		// Nothing ran, so the container says what it is rather than what
 		// happened to it, and it says when its children are not the whole list.
-		fmt.Fprintf(w, "%s%s%s\n", indent, label, bareSuffix(n))
-		for _, child := range n.Children {
-			renderNode(w, child, depth+1, c, bare)
+		row.tail = append(row.tail, tailPart{bareSuffix(n), ""})
+		writeRow(w, &row, c, cfg)
+		for _, child := range children {
+			renderNode(w, child, depth+1, c, cfg)
 		}
 		return
 	}
@@ -219,27 +432,37 @@ func renderNode(w io.Writer, n *Node, depth int, c *colors, bare bool) {
 	// A node that failed on its own account must show a mark even when it left
 	// no output — a bare t.Fail() otherwise renders as a green line beside a
 	// red exit code.
-	ownFailure := hasOwnDiagnostic(n) || failedOnItsOwn(n)
+	ownFailure := !unrun && (hasOwnDiagnostic(n) || failedOnItsOwn(n))
 	if ownFailure {
 		icon, clr := statusIcon(StatusFail, c)
-		suffix += fmt.Sprintf(" %s%s%s", clr, icon, c.reset)
+		row.tail = append(row.tail, tailPart{" " + icon, clr})
 	}
-
-	fmt.Fprintf(w, "%s%s%s %s(%s)%s\n",
-		indent, label, suffix,
-		c.dim, formatDuration(EffectiveDuration(n)), c.reset)
+	if n.Kind == KindSuite {
+		if counts := countsPhrase(nodeStats(n)); counts != "" {
+			row.tail = append(row.tail, tailPart{" — " + counts, ""})
+		}
+		row.tail = append(row.tail, duration()...)
+	} else if !unrun {
+		row.tail = append(row.tail, duration()...)
+	}
+	writeRow(w, &row, c, cfg)
 
 	if ownFailure {
-		if len(filterOutput(n.Output)) > 0 {
-			renderErrorOutput(w, n.Output, depth+1, c)
-		} else {
-			renderErrorOutput(w, []string{noDiagnosticNote}, depth+1, c)
-		}
+		renderErrorOutput(w, diagnostic(n.Output), depth+1, c)
 	}
 
-	for _, child := range n.Children {
-		renderNode(w, child, depth+1, c, bare)
+	for _, child := range children {
+		renderNode(w, child, depth+1, c, cfg)
 	}
+}
+
+// branchStyle is a branch's color, bold for what declares rather than
+// describes: suites, fixtures, methods, tests, benchmarks and fuzz targets.
+func branchStyle(n *Node, c *colors) string {
+	if n.Kind == KindSuite || n.Kind == KindFixture || n.Kind == KindMethod || n.Kind == KindTest || n.Kind == KindBenchmark || n.Kind == KindFuzz {
+		return c.bold
+	}
+	return ""
 }
 
 func statusIcon(s Status, c *colors) (string, string) {
@@ -249,9 +472,9 @@ func statusIcon(s Status, c *colors) (string, string) {
 	case StatusFail:
 		return "✗", c.red
 	case StatusSkip:
-		return "~", c.yellow
+		return "–", c.yellow
 	default:
-		return "?", c.dim
+		return "○", c.dim
 	}
 }
 
@@ -263,6 +486,20 @@ func formatNs(ns float64) string {
 		return fmt.Sprintf("%.0f", ns)
 	}
 	return fmt.Sprintf("%.1f", ns)
+}
+
+// showsDuration reports whether a row with a verdict carries its duration: a
+// suite, a method, a test or a fuzz target however short, any other row from
+// one second up.
+func showsDuration(n *Node) bool {
+	if noVerdict(n) {
+		return false
+	}
+	switch n.Kind {
+	case KindSuite, KindMethod, KindTest, KindFuzz:
+		return true
+	}
+	return EffectiveDuration(n) >= time.Second
 }
 
 func formatDuration(d time.Duration) string {
@@ -341,12 +578,12 @@ func renderBenchDeltaTable(w io.Writer, deltas []BenchDelta, c colors) { //nolin
 		if d.PercentChange >= 0 {
 			sign = "+"
 		}
-		warn, clr, reset := "", "", ""
+		clr, reset := "", ""
 		if d.Significant && d.PercentChange > 0 {
-			warn, clr, reset = " ⚠", c.red, c.reset
+			clr, reset = c.red, c.reset
 		}
 		fmt.Fprintf(w, "%s%s  %.1f  %.1f  %s%.1f%%%s%s\n",
-			clr, d.Key, d.OldNs, d.NewNs, sign, d.PercentChange, warn, reset)
+			clr, d.Key, d.OldNs, d.NewNs, sign, d.PercentChange, deltaMarks(d), reset)
 	}
 }
 
@@ -361,26 +598,23 @@ func renderSummary(w io.Writer, stats Stats, c colors) { //nolint:gocritic // hu
 	if stats.Skipped > 0 {
 		parts = append(parts, fmt.Sprintf("%s%d skipped%s", c.yellow, stats.Skipped, c.reset))
 	}
+	if stats.NotRun > 0 {
+		parts = append(parts, fmt.Sprintf("%s%d not run%s", c.dim, stats.NotRun, c.reset))
+	}
+	if stats.Vacuous > 0 {
+		parts = append(parts, fmt.Sprintf("%s%d vacuous%s", c.yellow, stats.Vacuous, c.reset))
+	}
+	if stats.AssertsBy > 0 {
+		parts = append(parts, fmt.Sprintf("%s%d asserting by other means%s", c.dim, stats.AssertsBy, c.reset))
+	}
 	if stats.FailedPackages > 0 {
-		parts = append(parts, fmt.Sprintf("%s%d failed packages%s", c.red, stats.FailedPackages, c.reset))
+		parts = append(parts, fmt.Sprintf("%s%s%s", c.red, countNoun(stats.FailedPackages, "failed package", "failed packages"), c.reset))
+	}
+	if stats.Stale > 0 {
+		parts = append(parts, fmt.Sprintf("%s%s%s", c.yellow, countNoun(stats.Stale, "stale package", "stale packages"), c.reset))
 	}
 
-	var counts []string
-	if stats.Suites > 0 {
-		counts = append(counts, fmt.Sprintf("%d suites", stats.Suites))
-	}
-	if stats.Behaviors > 0 {
-		counts = append(counts, fmt.Sprintf("%d behaviors", stats.Behaviors))
-	}
-	if stats.Tests > 0 {
-		counts = append(counts, fmt.Sprintf("%d stdlib tests", stats.Tests))
-	}
-	if stats.Benchmarks > 0 {
-		counts = append(counts, fmt.Sprintf("%d benchmarks", stats.Benchmarks))
-	}
-	if len(counts) == 0 {
-		counts = append(counts, "0 suites")
-	}
+	counts := countParts(stats)
 
 	if len(parts) == 0 {
 		// A spec that has not run has counts but no verdicts. Printing the
@@ -389,4 +623,19 @@ func renderSummary(w io.Writer, stats Stats, c colors) { //nolint:gocritic // hu
 		return
 	}
 	fmt.Fprintf(w, "%s: %s\n", strings.Join(counts, ", "), strings.Join(parts, ", "))
+}
+
+// formatMetrics renders a benchmark's reported metrics after the known
+// units, in unit order so two runs read alike.
+func formatMetrics(metrics map[string]float64) string {
+	units := make([]string, 0, len(metrics))
+	for u := range metrics {
+		units = append(units, u)
+	}
+	sort.Strings(units)
+	var b strings.Builder
+	for _, u := range units {
+		fmt.Fprintf(&b, " · %s %s", strconv.FormatFloat(metrics[u], 'f', -1, 64), u)
+	}
+	return b.String()
 }

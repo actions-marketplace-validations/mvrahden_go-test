@@ -11,12 +11,18 @@ type AlphaTestSuite struct {
 	Alpha *fixtures.AlphaSharedFixture
 }
 
+func (s *AlphaTestSuite) SuiteConfig() gotest.SuiteConfig {
+	cfg := gotest.DefaultSuiteConfig()
+	cfg.Parallel = true
+	return cfg
+}
+
 func (s *AlphaTestSuite) TestDataPathSet(t *gotest.T) {
 	gotest.NotEmpty(t, s.Alpha.DataPath)
 }
 
 func (s *AlphaTestSuite) TestHandleHydrated(t *gotest.T) {
-	gotest.NotEmpty(t, s.Alpha.Handle)
+	gotest.NotZero(t, s.Alpha.Handle)
 	_, err := s.Alpha.Handle.Seek(0, 0)
 	gotest.NoError(t, err)
 	b, err := io.ReadAll(s.Alpha.Handle)
@@ -29,9 +35,15 @@ type MultiTestSuite struct {
 	Beta  *fixtures.BetaSharedFixture
 }
 
+func (s *MultiTestSuite) SuiteConfig() gotest.SuiteConfig {
+	cfg := gotest.DefaultSuiteConfig()
+	cfg.Parallel = true
+	return cfg
+}
+
 func (s *MultiTestSuite) TestAlphaAvailable(t *gotest.T) {
 	gotest.NotEmpty(t, s.Alpha.DataPath)
-	gotest.NotEmpty(t, s.Alpha.Handle)
+	gotest.NotZero(t, s.Alpha.Handle)
 }
 
 func (s *MultiTestSuite) TestBetaAvailable(t *gotest.T) {
@@ -41,6 +53,12 @@ func (s *MultiTestSuite) TestBetaAvailable(t *gotest.T) {
 
 type GammaTestSuite struct {
 	Gamma *fixtures.GammaSharedFixture
+}
+
+func (s *GammaTestSuite) SuiteConfig() gotest.SuiteConfig {
+	cfg := gotest.DefaultSuiteConfig()
+	cfg.Parallel = true
+	return cfg
 }
 
 func (s *GammaTestSuite) TestDerivedFromAlpha(t *gotest.T) {

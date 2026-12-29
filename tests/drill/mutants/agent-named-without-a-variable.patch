@@ -1,0 +1,19 @@
+Expect: ^FAIL .*conformance/cli CLIRunManifest .* / names no agent without either \(
+Clause: when a -json run is made under an agent → names no agent without either
+--- a/internal/agentenv/agentenv.go
++++ b/internal/agentenv/agentenv.go
+@@ -55,12 +55,12 @@
+ 	for i, r := range Table {
+ 		v := strings.TrimSpace(getenv(r.Env))
+ 		switch {
+-		case v == "":
++		case v == "" && r.Value == "":
+ 		case r.Env == EnvAgent:
+ 			if !Falsey(v) {
+ 				return v, i
+ 			}
+-		case r.Value == "" || v == r.Value:
++		case r.Value == "" || v != "0":
+ 			return v, i
+ 		}
+ 	}

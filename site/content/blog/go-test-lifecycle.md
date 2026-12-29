@@ -1,10 +1,13 @@
 ---
-title: "Go Test Lifecycle: Setup, Teardown, and Execution Order"
+title: "Which setup runs before each Go test?"
 date: 2026-07-14
 description: "Go test setup and teardown, in order: suite hooks, fixture hooks, cleanup guarantees, and retries — the full gotest lifecycle from BeforeAll to AfterAll."
+desk: "Guides"
+topic: "Setup and isolation"
+floor: 1
+short: "Which hook runs when, and what still runs after a panic."
 tags: ["Patterns"]
 keywords: ["go test setup teardown", "go test lifecycle", "beforeeach aftereach go", "go test cleanup order"]
-cta_text: "See these lifecycle guarantees in your own suite."
 faq:
   - q: "Does AfterEach run after t.Fatal?"
     a: "Yes. AfterEach is deferred within each test's scope, so it runs even if the test method calls t.Fatal, panics, or fails an assertion that stops execution."
@@ -18,7 +21,7 @@ faq:
 
 Every test framework has setup and teardown. The interesting question is not *whether* they exist, but what guarantees the lifecycle gives you. Can `AfterAll` run if `BeforeAll` panics? Does `AfterEach` still execute on `t.Fatal`? Where do fixture hooks fit relative to suite hooks? If you have ever guessed at these answers while debugging a leaked database connection, this post is for you.
 
-Other posts in this series cover [fixture patterns]({{< ref "/blog/test-fixtures-in-go" >}}) and [getting started with suites]({{< ref "/blog/zero-to-suite" >}}). This post is different. It maps the full lifecycle from the inside out, so you build the correct mental model once and stop guessing.
+Trace one run from fixture setup through the final teardown. Pay attention to what survives between two methods.
 
 ## The four suite lifecycle hooks
 
@@ -120,10 +123,10 @@ Fixtures have their own set of lifecycle hooks: `BeforeAll`, `AfterAll`, `Before
 
 ```diagram
 Fixture.BeforeAll
-  └── Suite.BeforeAll
-        ├── Fixture.BeforeEach → Suite.BeforeEach → Test → Suite.AfterEach → Fixture.AfterEach
-        ├── Fixture.BeforeEach → Suite.BeforeEach → Test → Suite.AfterEach → Fixture.AfterEach
-        └── ...
+  ├── Suite.BeforeAll
+  │     ├── Fixture.BeforeEach → Suite.BeforeEach → Test → Suite.AfterEach → Fixture.AfterEach
+  │     ├── Fixture.BeforeEach → Suite.BeforeEach → Test → Suite.AfterEach → Fixture.AfterEach
+  │     └── ...
   └── Suite.AfterAll
 Fixture.AfterAll
 ```
@@ -176,14 +179,14 @@ type ServiceFixture struct {
 The generator resolves the dependency graph at build time and orders startup accordingly. Leaf dependencies start first, composed fixtures start after their dependencies are ready, and teardown happens in reverse:
 
 ```diagram
-DatabaseFixture.BeforeAll ──┐
+DatabaseFixture.BeforeAll ─┐
 CacheFixture.BeforeAll ────┤
                            └── ServiceFixture.BeforeAll
-                                 └── Suite.BeforeAll
-                                       └── tests...
+                                 ├── Suite.BeforeAll
+                                 │     └── tests...
                                  └── Suite.AfterAll
-                           └── ServiceFixture.AfterAll
-CacheFixture.AfterAll ─────┘
+                           ┌── ServiceFixture.AfterAll
+CacheFixture.AfterAll ─────┤
 DatabaseFixture.AfterAll ──┘
 ```
 
@@ -235,7 +238,7 @@ Here is the full lifecycle of a test run, from start to finish, with a composed 
 
 The per-test steps repeat for every test method. If the suite uses `SuiteConfig{Parallel: true}` with a returning `BeforeEach`, the test methods run concurrently, each with their own `ctx` from the suite's `BeforeEach` and their own fixture `BeforeEach`/`AfterEach` wrapping.
 
-> The cleanup guarantee applies at every level. Fixture `AfterAll` runs even if the suite's `BeforeAll` panics. Suite `AfterEach` runs even if the test method calls `t.Fatal`. The generated code registers teardown before calling setup, so the cleanup path is always in place before anything can go wrong.
+> The cleanup guarantee applies at every level. Fixture `AfterAll` runs even if the suite's `BeforeAll` panics. Suite `AfterEach` runs even if the test method calls `t.Fatal`. The generated code registers every teardown before anything it releases can go wrong: a suite's `AfterAll` and void `AfterEach` before their setup runs, a fixture's hooks and a returning `AfterEach` the moment their setup returns. A fixture hook that fails midway gets no teardown call, so it releases what it acquired before returning its error.
 
 ## When to use which hook
 
@@ -244,7 +247,7 @@ The lifecycle gives you four levels of setup and teardown, split across suites a
 - **`BeforeAll` / `AfterAll`** are for expensive, shared resources. Database connections, container startup, service initialization. These run once and are amortized across all tests in the suite. If setup takes more than a few milliseconds, it probably belongs here.
 - **`BeforeEach` / `AfterEach`** are for per-test isolation. Transactions, temp directories, fresh state. These ensure each test starts clean. The cost must be low enough to pay on every test.
 - **Returning `BeforeEach`** is for when tests need isolated context *and* you want method-level parallelism. The returned value gives each test its own state object, making concurrent execution safe without locks.
-- **Fixture hooks** are for infrastructure that multiple suites share. If two suites both need a Postgres connection, extract the connection management into a `DatabaseFixture` with its own `BeforeAll`/`AfterAll`. The suites reference the fixture; the fixture manages the resource.
+- **Fixture hooks** are for infrastructure that multiple suites need. If two suites both need a Postgres connection, extract the connection management into a `DatabaseFixture` with its own `BeforeAll`/`AfterAll`. The suites reference the fixture; the fixture manages the resource. Each suite gets its own instance; to set the resource up once for the whole run, make it a [shared fixture]({{< ref "/blog/shared-fixtures" >}}).
 
 A common pattern combines these levels: a fixture's `BeforeAll` starts a database, the fixture's `BeforeEach` begins a transaction, the suite's returning `BeforeEach` creates service instances using that transaction, and the fixture's `AfterEach` rolls back. Each level handles one concern.
 
@@ -252,6 +255,6 @@ A common pattern combines these levels: a fixture's `BeforeAll` starts a databas
 
 The lifecycle is designed so that each layer can be reasoned about independently. Fixtures do not need to know about suite hooks. Suites do not need to know about fixture composition. The generator wires them together in the correct order, and the cleanup guarantee ensures that teardown happens regardless of how tests terminate.
 
-If you remember one thing from this post, make it this: **teardown is registered before setup runs.** That single property is what makes the entire lifecycle reliable. Everything else follows from it.
+If you remember one thing from this post, make it this: **teardown is in place before anything it releases can go wrong.** A suite's void hooks register it before setup runs; a fixture, and a returning `BeforeEach`, register it as soon as setup returns, so nothing releases what was never acquired. That single property is what makes the entire lifecycle reliable. Everything else follows from it.
 
 For the fixture patterns that this lifecycle supports, see [Test Fixtures in Go]({{< ref "/blog/test-fixtures-in-go" >}}). For sharing fixtures across package boundaries, see [Shared Fixtures]({{< ref "/blog/shared-fixtures" >}}). For the full API surface, see the [reference documentation]({{< ref "/reference" >}}).

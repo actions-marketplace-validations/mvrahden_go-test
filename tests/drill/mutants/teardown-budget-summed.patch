@@ -1,0 +1,14 @@
+Expect: dagbudget: the hung release was not force-killed after 8s
+Judge: ./tests/canary CanaryDagTestSuite/TestTheTeardownBudgetIsTheLongestResidentChain
+Clause: when GOTEST_TIMEOUT_SCALE is 0.1 and shared fixtures declaring 20s, 30s on a 20s one, and a released 100s one are resident and an AfterAll never returns → their process is force-killed after 3s plus the longest chain still resident, 8s, and the run fails
+--- a/pkg/gotestruntime/sharedprogram.go
++++ b/pkg/gotestruntime/sharedprogram.go
+@@ -380,7 +380,7 @@
+ 	}
+ 	longest := time.Duration(0)
+ 	for i := range r.shares {
+-		longest = max(longest, chain(i))
++		longest += r.shares[i]
+ 	}
+ 	budget := sharedHeadroom() + longest
+ 	r.env.life.Reported(budget)

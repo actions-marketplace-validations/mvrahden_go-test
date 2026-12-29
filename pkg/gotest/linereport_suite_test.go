@@ -61,7 +61,9 @@ func maskPollCount(msg string) (masked string, count int) {
 type LineReportingTestSuite struct{}
 
 func (s *LineReportingTestSuite) SuiteConfig() gotest.SuiteConfig {
-	return gotest.SuiteConfig{Parallel: true}
+	cfg := gotest.DefaultSuiteConfig()
+	cfg.Parallel = true
+	return cfg
 }
 
 // --- Direct assertions (no helper chain) ---
@@ -149,7 +151,7 @@ func (s *LineReportingTestSuite) TestEventually(t *gotest.T) {
 			gotest.True(it, spy.failed)
 			masked, polls := maskPollCount(spy.msg)
 			gotest.MatchSnapshot(it, masked)
-			gotest.InDelta(it, 10, polls, 5)
+			assertPolled(it, polls)
 		})
 	})
 
@@ -163,7 +165,7 @@ func (s *LineReportingTestSuite) TestEventually(t *gotest.T) {
 			gotest.True(it, spy.failed)
 			masked, polls := maskPollCount(spy.msg)
 			gotest.MatchSnapshot(it, masked)
-			gotest.InDelta(it, 10, polls, 5)
+			assertPolled(it, polls)
 		})
 	})
 }
@@ -179,7 +181,7 @@ func (s *LineReportingTestSuite) TestHelperCallingEventually(t *gotest.T) {
 			gotest.True(it, spy.failed)
 			masked, polls := maskPollCount(spy.msg)
 			gotest.MatchSnapshot(it, masked)
-			gotest.InDelta(it, 10, polls, 5)
+			assertPolled(it, polls)
 		})
 	})
 }
@@ -191,7 +193,7 @@ func (s *LineReportingTestSuite) TestConsistently(t *gotest.T) {
 		w.It("failure references this file", func(it *gotest.T) {
 			spy := runSpy(func(t *spyT) {
 				count := 0
-				gotest.Consistently(t, 50*time.Millisecond, 10*time.Millisecond, func(poll *gotest.R) {
+				gotest.Consistently(t, time.Second, 10*time.Millisecond, func(poll *gotest.R) { // wide: poll 3 fails it at once; Windows ticks are coarse
 					count++
 					if count > 2 {
 						gotest.True(poll, false, "broke on poll %d", count)
@@ -202,4 +204,12 @@ func (s *LineReportingTestSuite) TestConsistently(t *gotest.T) {
 			gotest.MatchSnapshot(it, spy.msg)
 		})
 	})
+}
+
+// assertPolled bounds the poll count of a 200ms/20ms Eventually: at least one,
+// and nowhere near what a loop that never waits for its tick would reach.
+// Retrying itself is pinned in the async assertion suite.
+func assertPolled(t *gotest.T, polls int) {
+	gotest.GreaterOrEqual(t, polls, 1)
+	gotest.LessOrEqual(t, polls, 20)
 }

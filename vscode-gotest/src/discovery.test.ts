@@ -8,7 +8,12 @@ const {
   mockAccess,
   mockReadFile,
   mockShowWarningMessage,
+  mockBuildCliCommand,
 } = vi.hoisted(() => ({
+  mockBuildCliCommand: vi.fn(async () => ({
+    bin: "go",
+    args: ["run", "discover"],
+  })),
   script: { once: [], always: undefined, calls: [] } as SpawnScript,
   mockKill: vi.fn(),
   mockClearBinaryCache: vi.fn(),
@@ -47,20 +52,32 @@ vi.mock("node:fs/promises", () => ({
 vi.mock("node:child_process", async () => {
   const { createScriptedSpawn } =
     await import("./scriptedSpawn.test-support.js");
-  return { spawn: createScriptedSpawn(script, mockKill) };
+  // cli.js promisifies execFile at load; nothing here calls it.
+  return { spawn: createScriptedSpawn(script, mockKill), execFile: vi.fn() };
 });
 
-vi.mock("./cli.js", () => ({
-  buildCliCommand: async () => ({ bin: "go", args: ["run", "discover"] }),
+vi.mock("./cli.js", async (importOriginal) => ({
+  // The producer gate and its error are the real ones: the mock stands in
+  // for command resolution, not for what discovery checks.
+  ...(await importOriginal<typeof import("./cli.js")>()),
+  buildCliCommand: mockBuildCliCommand,
   formatCliCommand: () => "go run discover",
   clearBinaryCache: mockClearBinaryCache,
   scopedConfig: () => ({ get: () => undefined }),
   // Used by capture.js on a failed exit. A stub, not a copy: what it filters
-  // out is pinned in specView.test.ts, where the real one interprets an exit.
+  // out is pinned in panel/specData.test.ts, where the real one interprets an exit.
   stripGoRunExitEcho: (stderr: string) => stderr.trim(),
 }));
 
+vi.mock("./gomod.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./gomod.js")>()),
+  folderUsesGotest: vi.fn(async () => true),
+}));
+
 import { DiscoveryCache, DiscoveryService } from "./discovery.js";
+import { folderUsesGotest } from "./gomod.js";
+import { CliBelowFloorError, MIN_CLI_VERSION } from "./cli.js";
+import { BELOW_FLOOR, PSEUDO_ABOVE_FLOOR } from "./floor.test-support.js";
 
 function makeOutputChannel() {
   return {
@@ -74,8 +91,9 @@ function makeOutputChannel() {
 
 type Pkg = { importPath: string; dir: string };
 
-function discoverJson(pkgs: Pkg[]): string {
+function discoverJson(pkgs: Pkg[], version?: string | null): string {
   return JSON.stringify({
+    ...(version === null ? {} : { version: version ?? MIN_CLI_VERSION }),
     packages: pkgs.map((p) => ({
       importPath: p.importPath,
       dir: p.dir,
@@ -142,6 +160,34 @@ describe("DiscoveryService", () => {
       outputChannel as unknown as import("vscode").LogOutputChannel,
       snapshot as never,
     );
+  });
+
+  describe("in a folder that does not use gotest", () => {
+    it("starts no CLI, says why, and shows no toast", async () => {
+      // What a CLI would answer, were one started.
+      succeedsOnce([{ importPath: "example.com/pkg", dir: "/workspace/pkg" }]);
+      vi.mocked(folderUsesGotest).mockResolvedValueOnce(false);
+      await service.discover("/workspace", ["./..."]);
+      expect(script.calls).toHaveLength(0);
+      expect(outputChannel.info).toHaveBeenCalledWith(
+        "[discovery] skipping /workspace: no go.mod here requires or declares gotest",
+      );
+      expect(mockShowWarningMessage).not.toHaveBeenCalled();
+    });
+
+    it("empties a tree it had for the folder", async () => {
+      succeedsOnce([{ importPath: "example.com/pkg", dir: "/workspace/pkg" }]);
+      await service.discover("/workspace", ["./..."]);
+      expect(cache.packagesForWorkspace("/workspace")).toHaveLength(1);
+      succeedsOnce([{ importPath: "example.com/pkg", dir: "/workspace/pkg" }]);
+      vi.mocked(folderUsesGotest).mockResolvedValueOnce(false);
+      await service.discover("/workspace", ["./..."]);
+      expect(cache.packagesForWorkspace("/workspace")).toEqual([]);
+      expect(snapshot.updated.at(-1)).toEqual({
+        workspaceDir: "/workspace",
+        importPaths: [],
+      });
+    });
   });
 
   describe("when discovery succeeds immediately", () => {
@@ -253,6 +299,83 @@ describe("DiscoveryService", () => {
     });
   });
 
+  describe("producer version gate", () => {
+    const pkgs = [{ importPath: "example.com/a", dir: "/ws/a" }];
+
+    it("refuses a document without a version, without retrying", async () => {
+      script.always = { stdout: [discoverJson(pkgs, null)] };
+      await service.discover("/ws", ["./..."]);
+      expect(script.calls).toHaveLength(1);
+      expect(cache.packages).toHaveLength(0);
+      expect(mockShowWarningMessage).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `wrote no version, so it predates ${MIN_CLI_VERSION}`,
+        ),
+        "Open Output",
+      );
+    });
+
+    it("refuses a CLI below the floor, naming the version", async () => {
+      script.always = { stdout: [discoverJson(pkgs, BELOW_FLOOR)] };
+      await service.discover("/ws", ["./..."]);
+      expect(script.calls).toHaveLength(1);
+      expect(cache.packages).toHaveLength(0);
+      expect(mockShowWarningMessage).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `the CLI is ${BELOW_FLOOR}, but >= ${MIN_CLI_VERSION} is required`,
+        ),
+        "Open Output",
+      );
+    });
+
+    it("accepts a dev build and a commit after the floor", async () => {
+      script.once.push({
+        stdout: [discoverJson(pkgs, "dev (source checkout)")],
+      });
+      await service.discover("/ws", ["./..."]);
+      expect(cache.packages).toHaveLength(1);
+      script.once.push({
+        stdout: [discoverJson(pkgs, PSEUDO_ABOVE_FLOOR)],
+      });
+      await service.discover("/ws", ["./..."]);
+      expect(cache.packages).toHaveLength(1);
+      expect(mockShowWarningMessage).not.toHaveBeenCalled();
+    });
+
+    it("names the producer in the discovery log line", async () => {
+      script.once.push({ stdout: [discoverJson(pkgs, MIN_CLI_VERSION)] });
+      await service.discover("/ws", ["./..."]);
+      expect(outputChannel.info).toHaveBeenCalledWith(
+        expect.stringContaining(`from gotest ${MIN_CLI_VERSION}`),
+      );
+    });
+  });
+
+  describe("when go.mod pins a CLI below the floor", () => {
+    it("leaves the toast to the upgrade dialog and only logs", async () => {
+      mockBuildCliCommand.mockRejectedValueOnce(
+        new CliBelowFloorError("v1.31.1", "example.com/gotest", ["/ws"]),
+      );
+      await service.discover("/ws", ["./..."]);
+      expect(script.calls).toHaveLength(0);
+      expect(mockShowWarningMessage).not.toHaveBeenCalled();
+      expect(outputChannel.error).toHaveBeenCalledWith(
+        expect.stringContaining("go.mod pins gotest v1.31.1"),
+      );
+    });
+
+    it("still toasts a later failure of another kind", async () => {
+      mockBuildCliCommand.mockRejectedValueOnce(
+        new CliBelowFloorError("v1.31.1", "example.com/gotest", ["/ws"]),
+      );
+      await service.discover("/ws", ["./..."]);
+      const pkgs = [{ importPath: "example.com/a", dir: "/ws/a" }];
+      script.always = { stdout: [discoverJson(pkgs, null)] };
+      await service.discover("/ws", ["./..."]);
+      expect(mockShowWarningMessage).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe("when all retry attempts fail", () => {
     beforeEach(async () => {
       failsAlways("persistent failure");
@@ -303,6 +426,7 @@ describe("DiscoveryService", () => {
       script.once.push({
         stdout: [
           JSON.stringify({
+            version: MIN_CLI_VERSION,
             packages: [
               {
                 importPath: "example.com/pkg",
@@ -493,6 +617,7 @@ describe("DiscoveryCache broken packages", () => {
       fixtures: [],
       methods: [],
       benchmarks: [],
+      fuzzers: [],
     };
   }
 

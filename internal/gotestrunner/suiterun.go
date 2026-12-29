@@ -3,6 +3,7 @@ package gotestrunner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,9 +12,11 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
+	"github.com/mvrahden/go-test/internal/control"
 	"github.com/mvrahden/go-test/internal/protocol"
 )
 
@@ -30,13 +33,17 @@ type SuiteSpec struct {
 // to run in its own subprocess.
 type SuiteTarget struct {
 	SuiteSpec
-	BinaryPath   string   // path to compiled test binary
-	RunFlags     []string // test binary flags (with -test. prefix)
-	CoverProfile string   // per-suite cover profile path (empty if no -coverprofile)
-	BudgetFile   string   // sidecar path for teardown budget (empty = use default)
-	Bench        bool     // when true, run the Benchmark<SuiteName> wrapper instead of the suite's tests
-	BenchFilter  string   // raw -test.bench value carrying the user's sub-benchmark segments (empty = the exact Benchmark<SuiteName> wrapper)
-	Exclusive    bool     // SuiteConfig{Exclusive: true}: dispatched strictly alone, after every non-exclusive suite
+	BinaryPath   string    // path to compiled test binary
+	RunFlags     []string  // test binary flags (with -test. prefix)
+	CoverProfile string    // per-suite cover profile path (empty if no -coverprofile)
+	Bench        bool      // when true, run the Benchmark<SuiteName> wrapper instead of the suite's tests
+	BenchFilter  string    // raw -test.bench value carrying the user's sub-benchmark segments (empty = the exact Benchmark<SuiteName> wrapper)
+	Exclusive    bool      // SuiteConfig{Exclusive: true}: dispatched strictly alone, after every non-exclusive suite of its group
+	Group        string    // SuiteConfig.ExclusiveGroup: the scope the suite runs in, "" for the default group
+	FuzzFuncs    []string  // generated Fuzz<Suite>_<Method> wrapper names whose seed corpus replays alongside SuiteName in a plain run (ignored when Bench is true or RunFilter is set)
+	Exec         []string  // go test's -exec: the command the binary runs under (empty = the binary itself)
+	CountsDir    string    // where a text run's process writes its leaves' assertion counts (empty = it writes none)
+	Observe      *Observer // digests what the process reads (nil = it is not observed)
 }
 
 // SuiteResult holds the output from running a single suite subprocess.
@@ -45,100 +52,57 @@ type SuiteResult struct {
 	Stdout   []byte
 	Stderr   []byte
 	ExitCode int
+	// Started is when the process was started; Duration how long it ran.
+	// Together they give a package the clock its suites occupied.
+	Started  time.Time
 	Duration time.Duration
+	// CutShort reports that the run's context ended while the process ran.
+	CutShort bool
+	// DeadlineCut reports that the process was cut short and the run's
+	// context ended by its deadline: the suite did not finish.
+	DeadlineCut bool
+	// StoppedBy is the reason the suite process gave for a stop the runner
+	// did not send, such as "signal:SIGTERM"; empty when there was none.
+	StoppedBy string
+	// Hello is the version of the hello the process said on its channel, 0
+	// for none; Ended its done lines in order.
+	Hello int
+	Ended []control.Line
+	// Spawned reports that the process said it started a program.
+	Spawned bool
+	// Inputs are what the process was seen to read; nil when it was not
+	// observed.
+	Inputs *protocol.ObservedInputs
+	// Counts holds the protocol.LeafCount lines a text run's process wrote;
+	// nil when none was asked for or none was written.
+	Counts []byte
+	// relayed is the census the process's events went through as they were
+	// written; nil for events that wait in Stdout.
+	relayed *suiteCensus
+	// booked is the verdict the runner gave a suite no process ran; "" for
+	// one a process ran.
+	booked string
 }
 
-// RunMode controls how RunSuites executes and collects output.
+// RunMode controls how a run executes its suites and collects their output.
 type RunMode int
 
 const (
-	// RunBatchText runs suites directly (no test2json). Output is batched
-	// per-package: when all suites for a package complete, their output is
-	// written to stdout followed by a package summary line.
+	// RunBatchText runs suites with no converter, their stdout and stderr
+	// apart. Output is batched per-package: when all suites for a package
+	// complete, their output is written to stdout followed by a package
+	// summary line.
 	RunBatchText RunMode = iota
 
-	// RunStreamJSON wraps each suite with test2json and streams its JSON
-	// events to stdout as soon as it completes.
+	// RunStreamJSON converts each suite's output to JSON events with
+	// test2json beside it (see relay) and streams them to stdout as soon as
+	// the suite completes.
 	RunStreamJSON
 
-	// RunCaptureJSON wraps each suite with test2json and captures all JSON
-	// events into a buffer (nothing written to stdout).
+	// RunCaptureJSON converts each suite's output as RunStreamJSON does and
+	// captures all JSON events into a buffer (nothing written to stdout).
 	RunCaptureJSON
 )
-
-// RunSuites executes each suite target in its own subprocess with bounded
-// concurrency. Results are recorded via the collector, which handles
-// mode-specific output formatting, JSON event filtering, and package ordering.
-// barrier, when non-nil, runs at the bulk→tail boundary — after every
-// parallel suite has drained, before the first exclusive suite dispatches —
-// so the caller can re-window shared fixtures.
-func RunSuites(ctx context.Context, targets []SuiteTarget, extraEnv map[string]string, maxParallel int, collector *OutputCollector, barrier func()) {
-	if maxParallel <= 0 {
-		maxParallel = 2 * runtime.GOMAXPROCS(0)
-	}
-
-	pkgCount := map[string]int{}
-	var pkgOrder []string
-	localIdx := make([]int, len(targets))
-	for i := range targets {
-		if _, seen := pkgCount[targets[i].Package]; !seen {
-			pkgOrder = append(pkgOrder, targets[i].Package)
-		}
-		localIdx[i] = pkgCount[targets[i].Package]
-		pkgCount[targets[i].Package]++
-	}
-	for _, pkg := range pkgOrder {
-		collector.Register(pkg, pkgCount[pkg])
-	}
-
-	useTest2JSON := collector.UsesTest2JSON()
-
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, maxParallel)
-
-	env := os.Environ()
-	for k, v := range extraEnv {
-		env = append(env, k+"="+v)
-	}
-
-	var exclusiveIdx []int
-	for i, target := range targets { //nolint:gocritic // rangeValCopy: intentional
-		if target.Exclusive {
-			exclusiveIdx = append(exclusiveIdx, i)
-			continue
-		}
-		wg.Add(1)
-		go func(idx int, t SuiteTarget) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				return
-			}
-			defer func() { <-sem }()
-			r := RunSingleSuite(ctx, t, env, useTest2JSON)
-			collector.RecordResult(t.Package, localIdx[idx], r)
-		}(i, target)
-	}
-	wg.Wait()
-
-	if barrier != nil {
-		barrier()
-	}
-
-	// Exclusive suites own the machine: strictly after the parallel bulk,
-	// one at a time, in deterministic order. Their verdicts measure
-	// wall-clock behavior — timing budgets, contended resources — that
-	// concurrently running suites would corrupt.
-	sortTargetIndices(targets, exclusiveIdx)
-	for _, i := range exclusiveIdx {
-		if ctx.Err() != nil {
-			return
-		}
-		r := RunSingleSuite(ctx, targets[i], env, useTest2JSON)
-		collector.RecordResult(targets[i].Package, localIdx[i], r)
-	}
-}
 
 // SortTargetsSerial orders targets in place by (Package, SuiteName) — the
 // deterministic dispatch order RunBenchSuites executes them in.
@@ -148,15 +112,17 @@ func SortTargetsSerial(targets []SuiteTarget) {
 			return targets[a].Package < targets[b].Package
 		}
 		return targets[a].SuiteName < targets[b].SuiteName
-	}) //nolint:gocritic // mirror of sortTargetIndices over the targets themselves
+	}) //nolint:gocritic // mirror of sortDeferred over the targets themselves
 }
 
 // RunBenchSuites executes bench targets strictly one at a time, in slice
 // order (see SortTargetsSerial): benchmarks own the machine, and their
 // verdicts are wall-clock measurements no concurrent suite may corrupt.
 // beforeSlot/afterSlot (nil-safe) bracket each slot with its index, so the
-// caller can open and close per-slot fixture windows.
-func RunBenchSuites(ctx context.Context, targets []SuiteTarget, extraEnv map[string]string, collector *OutputCollector, beforeSlot, afterSlot func(i int)) {
+// caller can open and close per-slot fixture windows. envFor gives a slot
+// its environment, or the reason it is given up: a target whose fixture
+// never came up is booked as failed with that reason and never runs.
+func RunBenchSuites(ctx context.Context, targets []SuiteTarget, collector *OutputCollector, beforeSlot, afterSlot func(i int), envFor func(i int) (env []string, giveUp string)) {
 	pkgCount := map[string]int{}
 	var pkgOrder []string
 	localIdx := make([]int, len(targets))
@@ -172,10 +138,6 @@ func RunBenchSuites(ctx context.Context, targets []SuiteTarget, extraEnv map[str
 	}
 
 	useTest2JSON := collector.UsesTest2JSON()
-	env := os.Environ()
-	for k, v := range extraEnv {
-		env = append(env, k+"="+v)
-	}
 
 	for i := range targets {
 		if ctx.Err() != nil {
@@ -184,8 +146,11 @@ func RunBenchSuites(ctx context.Context, targets []SuiteTarget, extraEnv map[str
 		if beforeSlot != nil {
 			beforeSlot(i)
 		}
-		r := RunSingleSuite(ctx, targets[i], env, useTest2JSON)
-		collector.RecordResult(targets[i].Package, localIdx[i], r)
+		if env, giveUp := envFor(i); giveUp != "" {
+			collector.RecordGivenUp(targets[i].Package, localIdx[i], protocol.PrefixBenchmark+targets[i].SuiteName, giveUp)
+		} else {
+			runRecorded(ctx, collector, targets[i].Package, localIdx[i], targets[i], env, useTest2JSON)
+		}
 		if afterSlot != nil {
 			afterSlot(i)
 		}
@@ -193,7 +158,8 @@ func RunBenchSuites(ctx context.Context, targets []SuiteTarget, extraEnv map[str
 }
 
 func buildSuiteCmd(ctx context.Context, target SuiteTarget, env []string, test2json bool) *exec.Cmd { //nolint:gocritic // hugeParam: stable API
-	var testArgs []string
+	// As go test does: os.Exit(0) during a test panics instead of passing.
+	testArgs := []string{"-test.paniconexit0"}
 	switch {
 	case target.Bench:
 		// BenchFilter carries a user -bench pattern with sub-benchmark
@@ -212,7 +178,19 @@ func buildSuiteCmd(ctx context.Context, target SuiteTarget, env []string, test2j
 			testArgs = append(testArgs, "-test.benchmem")
 		}
 	case target.RunFilter != "":
+		// The user's -run narrowed to this process's own functions (see
+		// processRunFilter): another suite's Test function never runs here,
+		// and fuzz seeds replay only for a wrapper the pattern names.
 		testArgs = append(testArgs, "-test.run="+target.RunFilter)
+	case len(target.FuzzFuncs) > 0:
+		// No user filter: widen the run to an alternation of the suite's
+		// Test function and every generated Fuzz<Suite>_<Method> wrapper, so
+		// each fuzz func's seed corpus replays as ordinary subtests under a
+		// plain run (zero-cost regression testing). target.SuiteName already
+		// carries the "Test" prefix (see SuiteSpec.SuiteName), so it is used
+		// as-is here rather than re-prefixed.
+		alternates := append([]string{regexp.QuoteMeta(target.SuiteName)}, quoteAll(target.FuzzFuncs)...)
+		testArgs = append(testArgs, fmt.Sprintf("-test.run=^(?:%s)$", strings.Join(alternates, "|")))
 	default:
 		testArgs = append(testArgs, fmt.Sprintf("-test.run=^%s$", regexp.QuoteMeta(target.SuiteName)))
 	}
@@ -230,51 +208,144 @@ func buildSuiteCmd(ctx context.Context, target SuiteTarget, env []string, test2j
 	}
 
 	if target.CoverProfile != "" {
-		testArgs = append(testArgs, "-test.coverprofile="+target.CoverProfile)
+		testArgs = insertBeforeWords(testArgs, "-test.coverprofile="+target.CoverProfile)
 	}
 
-	if test2json {
-		args := []string{"tool", "test2json", "-p", target.Package, "-t", target.BinaryPath}
-		args = append(args, testArgs...)
-		cmd := exec.CommandContext(ctx, "go", args...)
-		cmd.Env = env
-		if target.BudgetFile != "" {
-			cmd.Env = append(cmd.Env, protocol.EnvTeardownBudgetFile+"="+target.BudgetFile)
-		}
-		cmd.Dir = target.Dir
-		return cmd
-	}
-
-	cmd := exec.CommandContext(ctx, target.BinaryPath, testArgs...) //nolint:gosec // G204: binary built by this tool, not user-supplied
-	cmd.Env = env
-	if target.BudgetFile != "" {
-		cmd.Env = append(cmd.Env, protocol.EnvTeardownBudgetFile+"="+target.BudgetFile)
-	}
+	argv := append(slices.Clone(target.Exec), target.BinaryPath)
+	argv = append(argv, testArgs...)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // G204: binary built by this tool, under the -exec command the user named
+	cmd.Env = slices.Clone(env)
 	cmd.Dir = target.Dir
 	return cmd
 }
 
-// RunSingleSuite executes a single suite subprocess.
-// When test2json is true, the binary is wrapped with `go tool test2json`.
-//
-// On context cancellation, cmd.Cancel sends SIGTERM to the process group.
-// A per-process kill timer (from the teardown budget file) then governs
-// when SIGKILL is sent, rather than Go's built-in WaitDelay.
-func RunSingleSuite(ctx context.Context, target SuiteTarget, env []string, test2json bool) SuiteResult { //nolint:gocritic // hugeParam: stable API
-	cmd := buildSuiteCmd(ctx, target, env, test2json)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+// startRetryFirst and startRetryLimit bound the retries of a suite process
+// whose executable is busy: 100ms, doubling to 800ms, 1.5s in all.
+const (
+	startRetryFirst = 100 * time.Millisecond
+	startRetryLimit = 800 * time.Millisecond
+)
 
-	start := time.Now()
+// startedSuite is a suite process started under its managed process.
+type startedSuite struct {
+	cmd            *exec.Cmd
+	mp             *ManagedProcess
+	stdout, stderr *bytes.Buffer
+	cutShort       *atomic.Bool
+	relay          *relay // the converter beside a suite on a JSON pipeline
+}
+
+// attachChannel hands a suite process its end of the channel; a variable so
+// tests can start one that never takes it.
+var attachChannel = (*control.ChildEnd).Attach
+
+// suiteStart starts a suite process; a variable so tests can count starts.
+var suiteStart = startSuite
+
+// startSuite starts a suite process; live, when not nil, relays its events
+// as the converter writes them.
+func startSuite(ctx context.Context, target SuiteTarget, env []string, test2json bool, live *liveSuite) (startedSuite, error) { //nolint:gocritic // hugeParam: a copy per start is nothing beside the process it starts
+	cmd := buildSuiteCmd(ctx, target, env, test2json)
+	s := startedSuite{cmd: cmd, stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, cutShort: &atomic.Bool{}}
+	link, child, err := control.New()
+	if err != nil {
+		return s, err
+	}
+	attachChannel(child, cmd)
+	if test2json {
+		// One writer for both streams gets one pipe, which keeps their order.
+		s.relay = startRelay(target, s.stdout, s.stderr, live)
+		cmd.Stdout, cmd.Stderr = s.relay, s.relay
+	} else {
+		cmd.Stdout, cmd.Stderr = s.stdout, s.stderr
+	}
 
 	mp := NewManagedProcess(cmd, ProcessConfig{
-		Grace:      GraceBudget,
-		BudgetFile: target.BudgetFile,
+		Grace:       GraceBudget,
+		Link:        link,
+		HoldJob:     true,
+		AwaitOutput: test2json && len(target.Exec) > 0,
 	})
-	if err := mp.Start(); err != nil {
-		return SuiteResult{Target: target, ExitCode: 2, Duration: time.Since(start)}
+	s.mp = mp
+	// exec cancels only a process still running when ctx ends.
+	cmd.Cancel = func() error {
+		s.cutShort.Store(true)
+		return mp.RequestStop()
 	}
+	err = mp.Start()
+	child.Close()
+	if err != nil {
+		if s.relay != nil {
+			s.relay.discard()
+		}
+		return s, err
+	}
+	return s, nil
+}
+
+// waitRetry waits d, or returns ctx's error once it ends.
+func waitRetry(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// RunSingleSuite executes a single suite subprocess: the binary, behind the
+// -exec command if there is one, as the root of its own process tree. When
+// test2json is true its stdout and stderr are one stream, which a converter
+// beside it turns into JSON events (see relay); the result carries the
+// suite's own exit status either way.
+//
+// On context cancellation, cmd.Cancel sends the suite process the stop line
+// on its channel, or, when it took none within helloWithin of its start or
+// the line cannot be written, a Ctrl-C to its tree. A suite stopped by the
+// line leaves what it started running; once the root has exited, the rest of
+// the group is interrupted and, past the budget, killed. The teardown budget
+// the process reports on its channel governs when the suite itself is
+// killed. Output is read by the managed process itself, so a grandchild
+// outside the group that keeps the pipes open holds the result for the drain
+// delay at most.
+func RunSingleSuite(ctx context.Context, target SuiteTarget, env []string, test2json bool) SuiteResult { //nolint:gocritic // hugeParam: stable API
+	return runSuiteProcess(ctx, target, env, test2json, nil)
+}
+
+// runSuiteProcess is RunSingleSuite, its events relayed through live as they
+// are written when live is not nil.
+func runSuiteProcess(ctx context.Context, target SuiteTarget, env []string, test2json bool, live *liveSuite) SuiteResult { //nolint:gocritic // hugeParam: as RunSingleSuite
+	counts, env := askCounts(target, env, test2json)
+	defer removeCounts(counts)
+	testlog, blind := askTestLog(&target, env)
+	defer removeCounts(testlog)
+	start := time.Now()
+	s, err := suiteStart(ctx, target, env, test2json, live)
+	for retry := time.Duration(0); errors.Is(err, syscall.ETXTBSY) && retry < startRetryLimit; {
+		// Another process still has the executable open for writing: a go
+		// command writing a tool into the shared build cache in place.
+		// Unix reports it; Windows refuses such a file with a sharing
+		// violation instead.
+		// It covers the binary the runner starts itself, not one an -exec
+		// command starts; copyFile's ForkLock guards the runner's own writes.
+		retry = max(2*retry, startRetryFirst)
+		if err = waitRetry(ctx, retry); err != nil {
+			break // a cancelled start, as exec reports one
+		}
+		s, err = suiteStart(ctx, target, env, test2json, live)
+	}
+	if err != nil {
+		return SuiteResult{
+			Target:   target,
+			Stderr:   fmt.Appendf(nil, "gotest: %s did not start: %v\n%s", target.SuiteName, err, foreignTargetNote(goSettings(), runtime.GOOS, runtime.GOARCH, target.Exec)),
+			ExitCode: 2,
+			Started:  start,
+			Duration: time.Since(start),
+		}
+	}
+	cmd, mp, stdout, stderr, cutShort := s.cmd, s.mp, s.stdout, s.stderr, s.cutShort
 
 	_ = mp.WaitWithGrace(ctx)
 	duration := time.Since(start)
@@ -283,274 +354,247 @@ func RunSingleSuite(ctx context.Context, target SuiteTarget, env []string, test2
 	if cmd.ProcessState != nil {
 		exitCode = cmd.ProcessState.ExitCode()
 	}
-
-	return SuiteResult{
-		Target:   target,
-		Stdout:   stdout.Bytes(),
-		Stderr:   stderr.Bytes(),
-		ExitCode: exitCode,
-		Duration: duration,
+	if s.relay != nil && s.relay.finish(exitCode) != nil && exitCode == 0 {
+		exitCode = 1 // no events to read a verdict from
 	}
+	// A failed test exits 1, a panic 2, os.Exit whatever it was given: each
+	// is a failed suite, 1, as go test reports it. A status the binary did
+	// not choose is left for RecordResult to read.
+	if _, how := ExitStatusVerdict(exitCode); how == "" && exitCode > 0 {
+		exitCode = 1
+	}
+
+	// A method the stop ended may still return and pass: the suite did not
+	// finish.
+	deadlineCut := cutShort.Load() && errors.Is(ctx.Err(), context.DeadlineExceeded)
+	r := SuiteResult{
+		Target:      target,
+		Stdout:      stdout.Bytes(),
+		Stderr:      stderr.Bytes(),
+		ExitCode:    exitCode,
+		Started:     start,
+		Duration:    duration,
+		CutShort:    cutShort.Load(),
+		DeadlineCut: deadlineCut,
+		StoppedBy:   mp.StoppedBy(),
+		Hello:       mp.Hello(),
+		Ended:       mp.Ended(),
+		Spawned:     mp.Spawned(),
+		Counts:      readCounts(counts),
+	}
+	switch {
+	case blind != "":
+		r.Inputs = &protocol.ObservedInputs{Blind: blind}
+	case testlog != "":
+		r.Inputs = target.Observe.observed(&target, env, testlog, &r)
+	}
+	return r
 }
 
-func readTeardownBudget(path string) time.Duration {
-	if path == "" {
-		return GracefulShutdownDelay
+// askTestLog names the test log a process of an observed target writes and
+// adds it to its flags; "" for none, with why it is not observed when that
+// is known before it starts.
+func askTestLog(target *SuiteTarget, env []string) (path, blind string) {
+	if target.Observe == nil {
+		return "", ""
 	}
-	data, err := os.ReadFile(path)
+	if blind := blindBefore(target, env); blind != "" {
+		return "", blind
+	}
+	path = target.Observe.logFile()
+	target.RunFlags = append([]string{"-test.testlogfile=" + path}, target.RunFlags...)
+	return path, ""
+}
+
+// askCounts creates the file a text run's suite process writes its leaves'
+// counts to and names it in env; "" and env as given for a process that
+// writes none. testing prints the counts' attributes only under -v.
+func askCounts(target SuiteTarget, env []string, test2json bool) (string, []string) { //nolint:gocritic // hugeParam: as RunSingleSuite
+	if target.CountsDir == "" || test2json || target.Bench {
+		return "", env
+	}
+	f, err := os.CreateTemp(target.CountsDir, "*.jsonl")
 	if err != nil {
-		return GracefulShutdownDelay
+		return "", env
 	}
-	d, err := time.ParseDuration(strings.TrimSpace(string(data)))
-	if err != nil || d <= 0 {
-		return GracefulShutdownDelay
-	}
-	return d
+	_ = f.Close()
+	return f.Name(), append(slices.Clone(env), protocol.EnvAssertionsFile+"="+f.Name())
 }
 
-func StripTrailingStatus(data []byte) []byte {
-	s := bytes.TrimRight(data, "\n")
-	idx := bytes.LastIndex(s, []byte("\n"))
-	if idx < 0 {
+// readCounts is what the process wrote to path, nil for none.
+func readCounts(path string) []byte {
+	if path == "" {
 		return nil
 	}
-	lastLine := string(s[idx+1:])
-	if lastLine == "PASS" || lastLine == "FAIL" {
-		return s[:idx+1]
+	data, _ := os.ReadFile(path) //nolint:gosec // G304: the file askCounts created
+	return data
+}
+
+func removeCounts(path string) {
+	if path != "" {
+		_ = os.Remove(path)
+	}
+}
+
+// StripTrailingStatus removes the binary's own PASS or FAIL status line, which
+// the runner reprints per package. It is the last such line, not necessarily
+// the last line: fixture teardown runs after m.Run printed it and may write.
+func StripTrailingStatus(data []byte) []byte {
+	lines := bytes.SplitAfter(data, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := string(bytes.TrimRight(lines[i], "\n")); line == "PASS" || line == "FAIL" {
+			rest := lines[i+1:]
+			if len(bytes.TrimSpace(bytes.Join(rest, nil))) == 0 {
+				rest = nil // only blank lines followed the status
+			}
+			return bytes.Join(append(lines[:i:i], rest...), nil)
+		}
 	}
 	return data
 }
 
-func WritePackageSummary(pkg string, failed bool, d time.Duration, verbose bool) {
-	switch {
-	case failed:
-		fmt.Fprintf(os.Stdout, "FAIL\nFAIL\t%s\t%.3fs\n", pkg, d.Seconds())
-	case verbose:
-		fmt.Fprintf(os.Stdout, "PASS\nok  \t%s\t%.3fs\n", pkg, d.Seconds())
-	default:
-		fmt.Fprintf(os.Stdout, "ok  \t%s\t%.3fs\n", pkg, d.Seconds())
-	}
-}
-
-// BuildSuiteTargets constructs SuiteTarget entries from compiled binaries
-// and suite names. suitesByPkg maps import path to a list of suite struct
-// names (e.g., "FooTestSuite"). The generated test function name is
-// "Test" + suite struct name.
-//
-// If userRunFilter is non-empty, only suites whose test function name
-// matches the filter regex are included.
-//
-// exclusiveByPkg (import path → suite struct name → true) marks suites with
-// SuiteConfig{Exclusive: true}; their targets carry Exclusive and are
-// dispatched strictly alone, after every non-exclusive suite (see RunSuites).
-func BuildSuiteTargets(compiled []CompileResult, suitesByPkg map[string][]string, dirsByPkg map[string]string, exclusiveByPkg map[string]map[string]bool, runFlags []string, userRunFilter string) []SuiteTarget {
-	binByPkg := make(map[string]string, len(compiled))
-	for _, cr := range compiled {
-		binByPkg[cr.Package] = cr.BinaryPath
-	}
-
+// suiteTargets builds the target of each planned suite of one compiled
+// package. suites are the package's share of a test run's selection, so no
+// selection is applied here. Each target runs the suite's Test function, its
+// fuzz wrappers' seeds beside it (see buildSuiteCmd), and the part of the
+// user's -run that enters its own top-level functions.
+func suiteTargets(bin CompileResult, suites []*PlannedSuite, runFlags []string, userRunFilter string) []SuiteTarget { //nolint:gocritic // hugeParam: once per package
 	translatedFlags := TranslateToTestBinaryFlags(runFlags)
-
-	var targets []SuiteTarget
-	for pkg, suites := range suitesByPkg {
-		bin, ok := binByPkg[pkg]
-		if !ok {
-			continue
-		}
-
-		pkgDir := dirsByPkg[pkg]
-
-		for _, suiteName := range suites {
-			testFuncName := "Test" + suiteName
-			if userRunFilter != "" && !matchesSuiteFunc(userRunFilter, testFuncName) {
-				continue
-			}
-			target := SuiteTarget{
-				SuiteSpec: SuiteSpec{
-					Package:   pkg,
-					Dir:       pkgDir,
-					SuiteName: testFuncName,
-				},
-				BinaryPath: bin,
-				RunFlags:   translatedFlags,
-				Exclusive:  exclusiveByPkg[pkg][suiteName],
-			}
-			if rf := suiteRunFilter(userRunFilter, testFuncName); rf != "" {
-				target.RunFilter = rf
-			}
-			targets = append(targets, target)
-		}
+	targets := make([]SuiteTarget, 0, len(suites))
+	for _, s := range suites {
+		funcs := suiteFuncs(s.Name, s.Testless, s.FuzzNames())
+		targets = append(targets, SuiteTarget{
+			SuiteSpec: SuiteSpec{
+				Package:   s.Package,
+				Dir:       s.Dir,
+				SuiteName: s.TestFunc(),
+				RunFilter: processRunFilter(userRunFilter, funcs),
+			},
+			BinaryPath: bin.BinaryPath,
+			RunFlags:   translatedFlags,
+			FuzzFuncs:  s.FuzzNames(),
+			Exclusive:  s.Exclusive,
+			Group:      s.Group,
+		})
 	}
 	return targets
 }
 
-// BuildBenchTargets constructs SuiteTarget entries for benchmark suites from
-// compiled binaries and bench-eligible suite names. benchesByPkg maps import
-// path to a list of suite struct names (e.g., "FooTestSuite") that have at
-// least one effective benchmark. The generated benchmark wrapper function
-// name is "Benchmark" + suite struct name.
-//
-// userRunFilter (from -run) and userBenchFilter (from -bench) are applied
-// independently, each matched against the benchmark wrapper name exactly as
-// matchesSuiteFunc does elsewhere (first slash segment only). When both are
-// non-empty, a suite must satisfy both (AND semantics) to be included;
-// either one alone filters on its own, and when both are empty all suites
-// are included.
+// suiteFuncs lists the top-level functions of a suite's test run: its Test
+// function unless it has none, and its generated fuzz wrappers, the names -v
+// prints for seed replays.
+func suiteFuncs(suiteName string, testless bool, fuzzFuncs []string) []string {
+	if testless {
+		return fuzzFuncs
+	}
+	return append([]string{"Test" + suiteName}, fuzzFuncs...)
+}
+
+// selectsSuite reports whether the user's -run filter enters one of funcs.
+func selectsSuite(userRunFilter string, funcs []string) bool {
+	if userRunFilter == "" {
+		return true
+	}
+	return slices.ContainsFunc(funcs, func(f string) bool { return selectsFunc(userRunFilter, f) })
+}
+
+// skipsSuite reports whether the user's -skip filter drops a suite whole: go
+// test would enter none of funcs. Otherwise the suite runs and the binary
+// applies the filter.
+func skipsSuite(userSkipFilter string, funcs []string) bool {
+	if userSkipFilter == "" || len(funcs) == 0 {
+		return false
+	}
+	return !slices.ContainsFunc(funcs, func(f string) bool { return !skipsFunc(userSkipFilter, f) })
+}
+
+// benchTargets builds the bench target of each planned suite whose package
+// compiled. suites are a bench run's selection (see benchRun): -run, -bench
+// and -skip are matched against Benchmark<Suite> there.
 //
 // A userBenchFilter with sub-benchmark segments additionally scopes what
 // runs inside the wrapper: the per-suite portion of the pattern (extracted
-// with suiteRunFilter, the same helper -run uses for subtest scoping) is
-// carried on the target as BenchFilter and becomes the binary's -test.bench
-// value, where go test's slash matching selects the b.Run sub-benchmarks.
-func BuildBenchTargets(compiled []CompileResult, benchesByPkg map[string][]string, dirsByPkg map[string]string, runFlags []string, userRunFilter, userBenchFilter string) []SuiteTarget {
+// with processRunFilter, the same helper -run uses) is carried on the target
+// as BenchFilter and becomes the binary's -test.bench value, where go test's
+// slash matching selects the b.Run sub-benchmarks.
+func benchTargets(compiled []CompileResult, suites []*PlannedSuite, runFlags []string, userBenchFilter string) []SuiteTarget {
 	binByPkg := make(map[string]string, len(compiled))
 	for _, cr := range compiled {
 		binByPkg[cr.Package] = cr.BinaryPath
 	}
-
 	translatedFlags := TranslateToTestBinaryFlags(runFlags)
-
 	var targets []SuiteTarget
-	for pkg, suites := range benchesByPkg {
-		bin, ok := binByPkg[pkg]
+	for _, s := range suites {
+		bin, ok := binByPkg[s.Package]
 		if !ok {
 			continue
 		}
-
-		pkgDir := dirsByPkg[pkg]
-
-		for _, suiteName := range suites {
-			benchFuncName := "Benchmark" + suiteName
-			if userRunFilter != "" && !matchesSuiteFunc(userRunFilter, benchFuncName) {
-				continue
-			}
-			if userBenchFilter != "" && !anyBranchMatchesSuiteFunc(userBenchFilter, benchFuncName) {
-				continue
-			}
-			target := SuiteTarget{
-				SuiteSpec: SuiteSpec{
-					Package:   pkg,
-					Dir:       pkgDir,
-					SuiteName: suiteName,
-				},
-				BinaryPath:  bin,
-				RunFlags:    translatedFlags,
-				Bench:       true,
-				BenchFilter: suiteRunFilter(userBenchFilter, benchFuncName),
-			}
-			targets = append(targets, target)
-		}
+		targets = append(targets, SuiteTarget{
+			SuiteSpec: SuiteSpec{
+				Package:   s.Package,
+				Dir:       s.Dir,
+				SuiteName: s.Name,
+			},
+			BinaryPath:  bin,
+			RunFlags:    translatedFlags,
+			Bench:       true,
+			BenchFilter: processRunFilter(userBenchFilter, []string{s.BenchFunc()}),
+		})
 	}
 	return targets
 }
 
-// sortTargetIndices orders target indices by (Package, SuiteName) so
-// exclusive dispatch is deterministic run over run.
-func sortTargetIndices(targets []SuiteTarget, idx []int) {
-	sort.Slice(idx, func(a, b int) bool {
-		ta, tb := targets[idx[a]], targets[idx[b]]
-		if ta.Package != tb.Package {
-			return ta.Package < tb.Package
-		}
-		return ta.SuiteName < tb.SuiteName
-	})
-}
-
-// matchesSuiteFunc checks if the user's -run regex could match a given
-// test function name. The first segment (before /) of the regex is tested
-// against the function name.
-// anyBranchMatchesSuiteFunc reports whether any top-level alternation branch
-// of pattern selects funcName by its first slash segment. matchesSuiteFunc
-// alone takes the first segment of the whole pattern, which drops every
-// suite but the first from "^BenchmarkFoo$/^A$|^BenchmarkBar$/^B$"-shaped
-// filters; sub-benchmark scoping needs each branch judged on its own.
-func anyBranchMatchesSuiteFunc(pattern, funcName string) bool {
-	for _, alt := range splitTopLevelOr(pattern) {
-		if matchesSuiteFunc(alt, funcName) {
-			return true
-		}
+// quoteAll returns regexp.QuoteMeta applied to each name, preserving order.
+func quoteAll(names []string) []string {
+	out := make([]string, len(names))
+	for i, n := range names {
+		out[i] = regexp.QuoteMeta(n)
 	}
-	return false
+	return out
 }
 
-func matchesSuiteFunc(runRegex string, funcName string) bool {
-	parts := strings.SplitN(runRegex, "/", 2)
-	topLevel := parts[0]
-	re, err := regexp.Compile(topLevel)
-	if err != nil {
-		return true // let the test binary report the invalid regex
-	}
-	return re.MatchString(funcName)
-}
-
-// suiteRunFilter extracts the portion of userRunFilter that applies to
-// testFuncName and includes a subtest component. Returns empty string when
-// the filter has no subtest part (suite-name-only matching suffices).
-func suiteRunFilter(userRunFilter, testFuncName string) string {
-	if userRunFilter == "" || !strings.Contains(userRunFilter, "/") {
+// processRunFilter narrows a user -run (or -bench) pattern to one suite
+// process's own top-level functions: every alternative whose first level
+// matches one of funcs is kept, its first level replaced by that function's
+// exact name and its later levels as written, so no other suite's function
+// runs in the process. Empty for no pattern; a pattern that does not compile
+// is passed whole for the binary to report.
+func processRunFilter(userFilter string, funcs []string) string {
+	if userFilter == "" {
 		return ""
 	}
-
-	alts := splitTopLevelOr(userRunFilter)
-	if len(alts) == 1 {
-		return userRunFilter
+	if _, err := parseNameFilter(userFilter, "-run"); err != nil {
+		return userFilter
 	}
-
-	var matching []string
-	for _, alt := range alts {
-		if matchesSuiteFunc(alt, testFuncName) {
-			matching = append(matching, alt)
-		}
-	}
-	if len(matching) == 0 {
-		return ""
-	}
-	return strings.Join(matching, "|")
-}
-
-// splitTopLevelOr splits a regex pattern on | that is not inside parentheses
-// or character classes.
-func splitTopLevelOr(pattern string) []string {
-	var result []string
-	depth := 0
-	start := 0
-	escaped := false
-	inBracket := false
-
-	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if c == '\\' {
-			escaped = true
-			continue
-		}
-		if c == '[' && !inBracket {
-			inBracket = true
-			continue
-		}
-		if c == ']' && inBracket {
-			inBracket = false
-			continue
-		}
-		if inBracket {
-			continue
-		}
-		switch c {
-		case '(':
-			depth++
-		case ')':
-			if depth > 0 {
-				depth--
+	alts, _ := splitNameFilter(userFilter)
+	var out []string
+	for _, elems := range alts {
+		re := regexp.MustCompile(rewriteName(elems[0]))
+		for _, f := range funcs {
+			if !re.MatchString(f) {
+				continue
 			}
-		case '|':
-			if depth == 0 {
-				result = append(result, pattern[start:i])
-				start = i + 1
+			alt := strings.Join(append([]string{"^" + regexp.QuoteMeta(f) + "$"}, elems[1:]...), "/")
+			if !slices.Contains(out, alt) {
+				out = append(out, alt)
 			}
 		}
 	}
-	return append(result, pattern[start:])
+	return strings.Join(out, "|")
+}
+
+// splitTopLevelOr splits a pattern into its alternatives as the testing
+// package does.
+func splitTopLevelOr(pattern string) []string { return splitTopLevel(pattern, '|') }
+
+// insertBeforeWords adds a flag ahead of the binary's own words, which the
+// translated -args left in place: flag parsing stops at the first word that
+// is not a flag.
+func insertBeforeWords(args []string, flag string) []string {
+	for i, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			return slices.Insert(slices.Clone(args), i, flag)
+		}
+	}
+	return append(slices.Clone(args), flag)
 }

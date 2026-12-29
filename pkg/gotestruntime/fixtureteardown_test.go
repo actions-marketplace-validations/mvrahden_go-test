@@ -11,6 +11,7 @@ import (
 
 // FixtureTeardownTestSuite covers the one policy both the in-process fixture
 // DAG and the generated shared-fixture subprocess run AfterAll under.
+// Sequential: asserts wall-clock budgets.
 type FixtureTeardownTestSuite struct{}
 
 func (s *FixtureTeardownTestSuite) TestPanicIsContained(t *gotest.T) {
@@ -85,6 +86,52 @@ func (s *FixtureTeardownTestSuite) TestBudget(t *gotest.T) {
 				AfterAll: func(ctx context.Context) error { return nil },
 			})
 			gotest.False(it, failed)
+		})
+	})
+}
+
+func (s *FixtureTeardownTestSuite) TestSetupBudget(t *gotest.T) {
+	t.When("every attempt and every release between them runs to its Timeout", func(w *gotest.T) {
+		w.It("finishes within the budget the setup reports", func(it *gotest.T) {
+			attempts := 0
+			setup := gotestruntime.FixtureSetup{
+				Name:    "Slow",
+				Timeout: 200 * time.Millisecond,
+				Retries: 1,
+				BeforeAll: func(ctx context.Context) error {
+					attempts++
+					<-ctx.Done()
+					if attempts == 1 {
+						return ctx.Err()
+					}
+					return nil
+				},
+				AfterAll: func(ctx context.Context) error {
+					<-ctx.Done()
+					return nil
+				},
+			}
+			start := time.Now()
+			gotest.NoError(it, gotestruntime.RunFixtureSetup(context.Background(), setup))
+			elapsed := time.Since(start)
+			gotest.LessOrEqual(it, elapsed, gotestruntime.SetupBudget(setup)+100*time.Millisecond)
+		})
+	})
+
+	t.When("there is no AfterAll to release between attempts", func(w *gotest.T) {
+		w.It("counts the attempts and the delays between them", func(it *gotest.T) {
+			gotest.Equal(it, 35*time.Second, gotestruntime.SetupBudget(gotestruntime.FixtureSetup{
+				Timeout:    10 * time.Second,
+				Retries:    2,
+				RetryDelay: 2500 * time.Millisecond,
+				BeforeAll:  func(context.Context) error { return nil },
+			}))
+		})
+	})
+
+	t.When("the Timeout is unbounded", func(w *gotest.T) {
+		w.It("has no budget", func(it *gotest.T) {
+			gotest.Zero(it, gotestruntime.SetupBudget(gotestruntime.FixtureSetup{Timeout: gotest.NoDeadline, Retries: 1}))
 		})
 	})
 }

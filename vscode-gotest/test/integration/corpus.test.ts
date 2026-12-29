@@ -1,9 +1,9 @@
 // The full pipeline, end to end.
 //
-// Every other test in this repo feeds the Spec View a stream someone wrote by
+// Every other test in this repo feeds the panel a stream someone wrote by
 // hand. This one runs a corpus of real Go suites — clean and adverse — through
 // the real CLI, captures stdout with the extension's own capture function, and
-// renders it through the real Spec View. Nothing about the stream is assumed;
+// renders it through the real panel. Nothing about the stream is assumed;
 // it is produced.
 //
 // The corpus lives in testdata/fixtures and deliberately contains suites that
@@ -11,8 +11,14 @@
 // fail to compile. A `testdata` directory is invisible to `go ./...` patterns,
 // so none of it can reach the repository's own build.
 
-import { describe, it, expect, beforeAll, vi } from "vitest";
-import { readFileSync, writeFileSync, mkdtempSync, readdirSync } from "node:fs";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import {
+  readFileSync,
+  writeFileSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
@@ -20,7 +26,7 @@ const state = vi.hoisted(() => ({
   workspaceDir: "",
   cliPath: "",
   autoRefresh: true,
-  panels: [] as { webview: { html: string; cspSource: string } }[],
+  panels: [] as import("./vscodeStub.js").StubPanel[],
 }));
 
 vi.mock("vscode", async () => {
@@ -28,7 +34,8 @@ vi.mock("vscode", async () => {
   return buildVscodeStub(state as never);
 });
 
-import { SpecViewPanel } from "../../src/specView.js";
+import { PanelHost } from "../../src/panel/host.js";
+import { shownHtml } from "./shownPanel.js";
 import { spawnTestProcess } from "../../src/runnerUtils.js";
 import { createRecordingChannel } from "./vscodeStub.js";
 
@@ -51,6 +58,10 @@ interface Expectation {
 // by the completeness guard.
 const FIXTURES: Record<string, Expectation> = {
   passing: { status: "pass", passed: 2, failed: 0, skipped: 0 },
+  // A suite in both test packages, and labels where one extends the other.
+  twins: { status: "pass", passed: 6, failed: 0, skipped: 0 },
+  // One behavior plus one fuzz target; its three seed rows are evidence.
+  fuzzing: { status: "pass", passed: 2, failed: 0, skipped: 0 },
   nested: {
     status: "pass",
     passed: 3,
@@ -169,6 +180,7 @@ const FIXTURES: Record<string, Expectation> = {
 interface SpecNode {
   display: string;
   status: string;
+  kind?: string;
   children: SpecNode[];
 }
 interface SpecPackage {
@@ -183,8 +195,10 @@ let spec: { packages: SpecPackage[]; stats: Record<string, number> };
 let html = "";
 let renderErrors: string[] = [];
 
+// A fuzz target counts once, as the CLI's stats count it: its seed rows
+// are evidence for one property, not behaviors of their own.
 function leavesOf(node: SpecNode, acc: SpecNode[] = []): SpecNode[] {
-  if (!node.children || node.children.length === 0) {
+  if (node.kind === "fuzz" || !node.children || node.children.length === 0) {
     acc.push(node);
     return acc;
   }
@@ -196,15 +210,17 @@ function packageNamed(name: string): SpecPackage | undefined {
   return spec.packages.find((p) => p.path === `gotest.fixtures/${name}`);
 }
 
+let tmp = "";
+
 beforeAll(async () => {
   // The fixture module is not part of the repository's workspace — that is the
   // point. A generated go.work joins it to the repo so the suites compile
   // against this working tree's gotest rather than a published release.
-  const tmp = mkdtempSync(path.join(tmpdir(), "gotest-corpus-"));
+  tmp = mkdtempSync(path.join(tmpdir(), "gotest-corpus-"));
   const workFile = path.join(tmp, "corpus.work");
   writeFileSync(
     workFile,
-    `go 1.25.0\n\nuse (\n\t${repoRoot}\n\t${fixturesDir}\n)\n`,
+    `go 1.26.0\n\nuse (\n\t${repoRoot}\n\t${fixturesDir}\n)\n`,
     "utf-8",
   );
 
@@ -242,17 +258,19 @@ beforeAll(async () => {
 
   const panelRecorder = createRecordingChannel();
   renderErrors = panelRecorder.errors;
-  const panel = new SpecViewPanel(panelRecorder.channel as never);
+  const panel = new PanelHost(panelRecorder.channel as never);
   await panel.show();
-  await panel.refresh(capturedStdout, "run");
-  html = state.panels[state.panels.length - 1].webview.html;
-
-  spec = JSON.parse(
-    /const SPEC_STATE = (.*);\n/.exec(html)?.[1] ?? "null",
-  ) as typeof spec;
+  await panel.refresh({ stream: capturedStdout, folder: repoRoot });
+  html = await shownHtml(state.panels[state.panels.length - 1].webview);
+  // The document the host keeps and serves the webview slices of.
+  spec = (panel as unknown as { lastSpecData: typeof spec }).lastSpecData;
 });
 
-describe("the corpus reaches the spec view", () => {
+afterAll(() => {
+  if (tmp) rmSync(tmp, { recursive: true, force: true });
+});
+
+describe("the corpus reaches the panel", () => {
   it("produced a stream and rendered it without reporting a problem", () => {
     expect(capturedStdout.length).toBeGreaterThan(100_000);
     expect(renderErrors).toEqual([]);

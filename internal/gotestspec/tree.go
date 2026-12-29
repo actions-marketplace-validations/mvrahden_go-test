@@ -1,6 +1,9 @@
 package gotestspec
 
 import (
+	"cmp"
+	"fmt"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -10,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/mvrahden/go-test/internal/about"
 	"github.com/mvrahden/go-test/internal/protocol"
 )
 
@@ -34,6 +38,9 @@ const (
 	// KindBenchmark is appended at the end of the iota block to keep the
 	// numeric values of the existing kinds stable across serialized state.
 	KindBenchmark
+	// KindFuzz is a suite's fuzz target: a generated Fuzz<Suite>_<Method>
+	// wrapper re-homed under its suite, its seed replays as children.
+	KindFuzz
 )
 
 // Vocab records which gotest call declared a subtest. Like the description, it
@@ -89,26 +96,45 @@ func opensWithConnective(label string) bool {
 type Declaration struct {
 	Label string
 	Vocab Vocab
+	// Twin marks a top-level suite both test packages declare: its second
+	// instance in a run is the external suite, not a second run.
+	Twin bool
 }
 
-// DeclarationIndex maps a package's test paths ("TestUserServiceTestSuite/
-// TestCreate/email_is_valid") to what source declares about them. The paths are
-// the ones go test prints, which is what lets a declaration and an observation
-// of the same behavior be one node rather than two.
+// DeclKey keys a declaration by its written levels from the top-level test
+// down; "a/b" as one level and "a" then "b" are different keys.
+func DeclKey(levels ...string) string { return strings.Join(levels, "\x00") }
+
+// DeclarationIndex maps a package's declarations, by DeclKey of their levels
+// ("TestUserServiceTestSuite", "TestCreate", "email_is_valid"), to what source
+// declares about them. The levels are the ones go test prints, which is what
+// lets a declaration and an observation of the same behavior be one node
+// rather than two.
 type DeclarationIndex map[string]map[string]Declaration
 
-func (i DeclarationIndex) lookup(pkgPath, testPath string) Declaration {
+func (i DeclarationIndex) lookup(pkgPath, key string) Declaration {
 	if i == nil {
 		return Declaration{}
 	}
-	return i[pkgPath][testPath]
+	return i[pkgPath][key]
 }
 
 type buildConfig struct {
-	decls DeclarationIndex
+	decls     DeclarationIndex
+	skipCalls SkipCalls
 }
 
 type BuildOption func(*buildConfig)
+
+// SkipCalls maps a package's path to the source lines of its test files
+// that call Skip or Skipf, each as "file.go:N".
+type SkipCalls map[string]map[string]bool
+
+// WithSkipCalls supplies where the source skips, so a skipped node's last
+// logged line can be told for the skip's message.
+func WithSkipCalls(calls SkipCalls) BuildOption {
+	return func(c *buildConfig) { c.skipCalls = calls }
+}
 
 // WithDeclarations supplies what the source declares, so the tree can show the
 // developer's own words. Without it the tree falls back to reconstructing a
@@ -159,21 +185,96 @@ type Node struct {
 	// list — a statically read method that declares behaviors whose names or
 	// existence depend on runtime values. A tree stream never sets it, because
 	// what ran is by definition all there was.
-	Incomplete  bool
-	Variant     int
-	duplicate   bool
+	Incomplete bool
+	// NotRun marks a node the source declares that the stream laid over it
+	// did not report (see Overlay). It has no verdict and no duration.
+	NotRun bool
+	// File and Line say where the source declares the node: File relative
+	// to the package directory, as gotest discover gives it. Empty for a
+	// node only a run revealed.
+	File    string
+	Line    int
+	Variant int
+	// Run and Runs say which run of a repeated top-level node this is, as
+	// under -count; both 0 when the stream holds one run.
+	Run  int
+	Runs int
+	// SkipReason is the message a skip gave (see readSkipReasons); empty
+	// when it gave none or the stream cannot say.
+	SkipReason string
+	// Assertions is how many assertions the test made, as the runtime
+	// reported it on a leaf; nil when it did not (an older runtime, a
+	// skipped or interior test, a benchmark or a fuzz target).
+	Assertions *int
+	// AssertsBy is the reason the test declared for asserting by other
+	// means than gotest's assertions; empty when it declared none.
+	AssertsBy string
+	// Reported is the own level go test reported when it is not Name: a
+	// twin's TestCreate#01, whose #01 is testing's, not the developer's.
+	Reported    string
 	Iterations  int
 	NsPerOp     float64
 	BytesPerOp  int64
 	AllocsPerOp int64
+	// Metrics are the result line's other "<value> <unit>" pairs: MB/s and
+	// what ReportMetric added.
+	Metrics map[string]float64
+	// Procs is the GOMAXPROCS suffix of the result line.
+	Procs int
 }
 
 type Package struct {
-	Path     string
+	Path string
+	// Dir is the package's directory, when the tree was read from source.
+	Dir string
+	// RunLevel marks a package the run booked for itself (shared fixtures,
+	// an interrupt, …): its events said so.
+	RunLevel bool
 	Status   Status
 	Duration time.Duration
 	Nodes    []*Node
 	Output   []string
+	// InputHash is the hash the run stamped the package's verdict with; ""
+	// for none, as in a stream go test wrote.
+	InputHash string
+	// Freshness says whether the verdict still belongs to the tree, once
+	// MarkFreshness has judged it; "" before.
+	Freshness Freshness
+	Reuse     *LocalReuse
+}
+
+// Freshness is whether a package's verdict judged the source the tree
+// holds now.
+type Freshness string
+
+const (
+	// FreshCurrent is a verdict whose input hash the tree's package has.
+	FreshCurrent Freshness = "current"
+	// FreshStale is a verdict whose package's inputs changed, or is gone.
+	FreshStale Freshness = "stale"
+	// FreshUnknown is a verdict the run stamped with no hash.
+	FreshUnknown Freshness = "unknown"
+)
+
+// StaleMark is what the text and Markdown renderings say beside a package
+// whose verdict is stale.
+const StaleMark = "STALE: its inputs changed since the run"
+
+// MarkFreshness judges each package's verdict against current, the input
+// hashes of the tree's packages now; a package the run booked for itself
+// is left unjudged.
+func MarkFreshness(packages []*Package, current map[string]string) {
+	for _, pkg := range packages {
+		switch {
+		case pkg.RunLevel:
+		case pkg.InputHash == "":
+			pkg.Freshness = FreshUnknown
+		case current[pkg.Path] == pkg.InputHash:
+			pkg.Freshness = FreshCurrent
+		default:
+			pkg.Freshness = FreshStale
+		}
+	}
 }
 
 type Stats struct {
@@ -181,6 +282,7 @@ type Stats struct {
 	Behaviors  int
 	Tests      int
 	Benchmarks int
+	Fuzzers    int
 	Passed     int
 	Failed     int
 	Skipped    int
@@ -189,10 +291,18 @@ type Stats struct {
 	// carry no failing behavior, so folding them into Failed would break the
 	// Passed+Failed+Skipped arithmetic; they are counted as what they are.
 	FailedPackages int
-}
-
-func (s Stats) Total() int {
-	return s.Passed + s.Failed + s.Skipped
+	// NotRun counts the behaviors and fuzz targets without a verdict: declared
+	// and not reported, or started and never ended.
+	NotRun int
+	// Vacuous counts the leaves that passed without an assertion and
+	// declared no other means (see Node.Vacuous).
+	Vacuous int
+	// AssertsBy counts the leaves that declared they assert by other means.
+	AssertsBy int
+	// Excluded counts the leaves the X_ prefix excludes, or one above them.
+	Excluded int
+	// Stale counts the packages whose verdict MarkFreshness found stale.
+	Stale int
 }
 
 func BuildTree(events []TestEvent, opts ...BuildOption) []*Package {
@@ -202,24 +312,45 @@ func BuildTree(events []TestEvent, opts ...BuildOption) []*Package {
 	}
 
 	pkgs := map[string]*Package{}
-	nodes := map[string]map[string]*Node{}
-	// Track top-level test run counts per package to detect ptest/pxtest duplicates.
-	topRunCount := map[string]map[string]int{}
+	builds := map[string]*treeBuild{}
+	// Build diagnostics are keyed by build, not by package: they go to every
+	// package that build failed.
+	buildOutput := map[string][]string{}
+	failedBuild := map[string]string{}
+	benchScans := map[*Node]*benchScan{}
+	stamped := stampedPackages(events)
 
-	for _, ev := range events {
+	for i := range events {
+		ev := &events[i]
+		if ev.Action == ActionBuildOutput || ev.Action == ActionBuildFail {
+			if ev.Output != "" {
+				buildOutput[ev.ImportPath] = append(buildOutput[ev.ImportPath], ev.Output)
+			}
+			continue
+		}
+		if isRunEvent(ev) {
+			// The run's own events describe the run, not a package.
+			continue
+		}
 		pkg := pkgs[ev.Package]
 		if pkg == nil {
 			pkg = &Package{Path: ev.Package}
 			pkgs[ev.Package] = pkg
-			nodes[ev.Package] = map[string]*Node{}
-			topRunCount[ev.Package] = map[string]int{}
+			builds[ev.Package] = newTreeBuild(pkg, stamped[ev.Package])
+		}
+		if ev.RunLevel {
+			pkg.RunLevel = true
 		}
 
 		if ev.Test == "" {
+			pkg.InputHash = cmp.Or(ev.InputHash, pkg.InputHash)
 			switch ev.Action {
 			case ActionPass, ActionFail:
-				pkg.Status = statusFrom(ev.Action)
+				pkg.Status = verdictOver(pkg.Status, statusFrom(ev.Action))
 				pkg.Duration = elapsed(ev.Elapsed)
+				if ev.FailedBuild != "" {
+					failedBuild[ev.Package] = ev.FailedBuild
+				}
 			case ActionOutput:
 				if !protocol.IsPackageSummaryLine(ev.Output) {
 					pkg.Output = append(pkg.Output, ev.Output)
@@ -228,92 +359,20 @@ func BuildTree(events []TestEvent, opts ...BuildOption) []*Package {
 			continue
 		}
 
-		segments := splitTestPath(ev.Test)
-		nmap := nodes[ev.Package]
-
-		// Detect duplicate top-level run (ptest/pxtest same-name suite).
-		if ev.Action == ActionRun && len(segments) == 1 {
-			topRunCount[ev.Package][segments[0]]++
-			if topRunCount[ev.Package][segments[0]] > 1 {
-				// Create a duplicate node; children with #NN suffixes will attach here.
-				dup := &Node{Name: segments[0], duplicate: true, Start: ev.Time}
-				dupPath := segments[0] + "\x00dup"
-				nmap[dupPath] = dup
-				pkg.Nodes = append(pkg.Nodes, dup)
-				continue
-			}
-		}
-
-		// Resolve parent for children with #NN suffix (belongs to duplicate node).
-		resolvedSegments := segments
-		if len(segments) > 1 {
-			resolvedSegments = resolveDuplicateSegments(segments, nmap)
-		}
-
-		// The index is keyed by the path go test would print for a first,
-		// undisambiguated run, so duplicate bookkeeping is stripped before
-		// lookup: a suite that runs twice declares its behaviors once.
-		cleanSegments := make([]string, len(resolvedSegments))
-		for i, seg := range resolvedSegments {
-			cleanSegments[i] = stripDuplicateSuffix(strings.TrimSuffix(seg, "\x00dup"))
-		}
-
-		for i := range resolvedSegments {
-			path := strings.Join(resolvedSegments[:i+1], "/")
-			if nmap[path] != nil {
-				continue
-			}
-			name := resolvedSegments[i]
-			// Strip #NN suffix from display for children of duplicate runs.
-			cleanName := stripDuplicateSuffix(name)
-			decl := cfg.decls.lookup(ev.Package, strings.Join(cleanSegments[:i+1], "/"))
-			n := &Node{
-				Name:        cleanName,
-				Vocab:       decl.Vocab,
-				SourceLabel: decl.Label,
-			}
-			nmap[path] = n
-			if i == 0 {
-				pkg.Nodes = append(pkg.Nodes, n)
-			} else {
-				parent := nmap[strings.Join(resolvedSegments[:i], "/")]
-				parent.Children = append(parent.Children, n)
-			}
-		}
-
-		node := nmap[strings.Join(resolvedSegments, "/")]
-		// Route top-level pass/fail/output to duplicate if original already resolved.
-		if len(resolvedSegments) == 1 && node.Status != StatusNone {
-			dupPath := resolvedSegments[0] + "\x00dup"
-			if dup := nmap[dupPath]; dup != nil {
-				node = dup
-			}
-		}
+		e := builds[ev.Package].place(ev)
+		node := e.node
 		switch ev.Action {
 		case ActionOutput:
 			node.Output = append(node.Output, ev.Output)
-			lastSegment := resolvedSegments[len(resolvedSegments)-1]
-			if isBenchmarkName(lastSegment) {
-				// test2json "output" events are not guaranteed line-aligned;
-				// under real subprocess pipe timing a bench result line can
-				// arrive split mid-token across two consecutive events. Scan
-				// the node's joined output (not just this single event) so a
-				// line only completed by a later event is still found. This
-				// mirrors the defense harvestPackageOutputSamples applies to
-				// the untagged package-output path (see baseline.go).
-				if iters, nsPerOp, bPerOp, allocsPerOp, ok := scanBenchOutput(node.Output); ok {
-					node.Iterations = iters
-					node.NsPerOp = nsPerOp
-					node.BytesPerOp = bPerOp
-					node.AllocsPerOp = allocsPerOp
-					// go test's own -json encoder never emits a "pass"
-					// event for a benchmark (see ActionBench doc comment);
-					// reaching a parsed ns/op line is the only success
-					// signal a real benchmark run ever produces.
-					if node.Status == StatusNone {
-						node.Status = StatusPass
-					}
+			// A sub-benchmark's level is whatever b.Run was given; the
+			// benchmark above it is what makes its output a result line.
+			if e.underBenchmark() {
+				scan := benchScans[node]
+				if scan == nil {
+					scan = &benchScan{}
+					benchScans[node] = scan
 				}
+				scan.read(node, ev.Output)
 			}
 		case ActionRun:
 			if node.Start.IsZero() {
@@ -326,22 +385,47 @@ func BuildTree(events []TestEvent, opts ...BuildOption) []*Package {
 				node.Status = StatusPass
 			}
 		case ActionPass, ActionFail, ActionSkip:
-			node.Status = statusFrom(ev.Action)
+			node.Status = verdictOver(node.Status, statusFrom(ev.Action))
 			node.Duration = elapsed(ev.Elapsed)
 			node.End = ev.Time
+		case ActionAttr:
+			readAttr(node, ev.Key, ev.Value)
 		}
 	}
 
-	for _, pkg := range pkgs {
-		seen := map[string]int{}
+	for node, scan := range benchScans {
+		scan.end(node)
+	}
+	for path, build := range failedBuild {
+		pkgs[path].Output = append(slices.Clone(buildOutput[build]), pkgs[path].Output...)
+	}
+
+	for path, pkg := range pkgs {
+		builds[path].prune()
+		readSkipReasons(pkg.Nodes, cfg.skipCalls[path])
+		splitRuns(pkg.Nodes, func(name string) bool {
+			return cfg.decls.lookup(path, DeclKey(name)).Twin
+		})
+		if cfg.decls != nil {
+			declare(pkg.Nodes, nil, func(levels []string) Declaration {
+				return cfg.decls.lookup(path, DeclKey(levels...))
+			})
+		}
+		attachFuzzWrappers(pkg)
+		// Completion order is dispatch order, which parallel suite processes
+		// shuffle; by name, two runs of one package render alike. A suite run
+		// twice (ptest and pxtest) keeps its first run first.
+		sort.SliceStable(pkg.Nodes, func(i, j int) bool {
+			a, b := pkg.Nodes[i], pkg.Nodes[j]
+			if a.Name != b.Name {
+				return a.Name < b.Name
+			}
+			return a.Variant < b.Variant
+		})
 		for _, n := range pkg.Nodes {
 			classify(n, true)
-			seen[n.Name]++
-			if n.duplicate {
-				n.Variant = seen[n.Name]
-				n.External = true
-			}
 		}
+		FailBranches(pkg)
 	}
 
 	result := make([]*Package, 0, len(pkgs))
@@ -362,65 +446,325 @@ func BuildTree(events []TestEvent, opts ...BuildOption) []*Package {
 	return result
 }
 
-// resolveDuplicateSegments checks if a child path belongs to a duplicate
-// top-level node (parent has #NN suffix pattern) and remaps it.
-func resolveDuplicateSegments(segments []string, nmap map[string]*Node) []string {
-	topName := segments[0]
-	dupPath := topName + "\x00dup"
-	if nmap[dupPath] == nil {
-		return segments
+// stampedPackages are the packages one of whose runs carries a Subtest:
+// their events say where each test sits. An unstamped run among them falls
+// back to the split, as a stream composed from an older CLI's has.
+func stampedPackages(events []TestEvent) map[string]bool {
+	stamped := map[string]bool{}
+	for i := range events {
+		ev := &events[i]
+		if ev.Action == ActionRun && ev.Gotest != nil && ev.Gotest.Subtest != "" {
+			stamped[ev.Package] = true
+		}
 	}
+	return stamped
+}
 
-	// Check if any child segment has the #NN suffix indicating it belongs to
-	// the duplicate run.
-	for _, seg := range segments[1:] {
-		if hasDuplicateSuffix(seg) {
-			out := make([]string, len(segments))
-			out[0] = topName + "\x00dup"
-			for i := 1; i < len(segments); i++ {
-				out[i] = stripDuplicateSuffix(segments[i])
+// treeBuild assembles one package's nodes. A node is keyed by its instance
+// and full name, which testing keeps unique within an instance; where it
+// sits comes from the stamps, else from the Placer, which reads the
+// stream's order.
+type treeBuild struct {
+	pkg     *Package
+	placer  *protocol.Placer // nil when the package is stamped
+	placed  map[treeKey]protocol.Placement
+	entries map[treeKey]*treeEntry
+}
+
+type treeKey struct {
+	instance int
+	test     string
+}
+
+type treeEntry struct {
+	node   *Node
+	parent *treeEntry // nil for a top-level node
+	// placeholder marks a node made before its own run: for a child whose
+	// parent the stream had not started, or an event without a run.
+	placeholder bool
+	reported    bool // an event of its own arrived
+}
+
+func newTreeBuild(pkg *Package, stamped bool) *treeBuild {
+	b := &treeBuild{pkg: pkg, entries: map[treeKey]*treeEntry{}}
+	if stamped {
+		b.placed = map[treeKey]protocol.Placement{}
+	} else {
+		b.placer = protocol.NewPlacer()
+	}
+	return b
+}
+
+// placement is where ev's test sits. A stamped non-run event takes its
+// run's placement; one that comes before its run is guessed, and the run
+// replaces the guess.
+func (b *treeBuild) placement(ev *TestEvent) protocol.Placement {
+	if b.placer != nil {
+		return b.placer.Place(string(ev.Action), ev.Test)
+	}
+	var st protocol.Stamp
+	if ev.Gotest != nil {
+		st = *ev.Gotest
+	}
+	if ev.Action == ActionRun {
+		pl := protocol.PlacementFromStamp(ev.Test, st)
+		b.placed[treeKey{pl.Instance, ev.Test}] = pl
+		return pl
+	}
+	n := max(st.Instance, 1)
+	if pl, ok := b.placed[treeKey{n, ev.Test}]; ok {
+		return pl
+	}
+	return protocol.Guess(ev.Test, n)
+}
+
+// place reads one test event and returns its node.
+func (b *treeBuild) place(ev *TestEvent) *treeEntry {
+	action, test := ev.Action, ev.Test
+	pl := b.placement(ev)
+	key := treeKey{pl.Instance, test}
+	e := b.entries[key]
+	switch {
+	case e == nil:
+		e = &treeEntry{node: &Node{Name: pl.Written, Reported: reported(pl)}, placeholder: action != ActionRun}
+		b.entries[key] = e
+		b.link(e, pl)
+	case e.placeholder && action == ActionRun:
+		// Its run says where it sits; the guess it was made by goes.
+		b.unlink(e)
+		e.node.Name, e.node.Reported = pl.Written, reported(pl)
+		e.placeholder = false
+		b.link(e, pl)
+	}
+	e.reported = true
+	return e
+}
+
+// reported is pl's own level when it differs from the written one.
+func reported(pl protocol.Placement) string {
+	if pl.Own == pl.Written {
+		return ""
+	}
+	return pl.Own
+}
+
+// link hangs e under its parent, making a placeholder for a parent not seen.
+// A top-level node of a later instance keeps it; splitRuns reads whether it
+// is the external twin or a later run.
+func (b *treeBuild) link(e *treeEntry, pl protocol.Placement) {
+	if pl.Parent == "" {
+		e.parent = nil
+		if pl.Instance >= 2 {
+			e.node.Variant = pl.Instance
+		}
+		b.pkg.Nodes = append(b.pkg.Nodes, e.node)
+		return
+	}
+	key := treeKey{pl.Instance, pl.Parent}
+	parent := b.entries[key]
+	if parent == nil {
+		guess := protocol.Guess(pl.Parent, pl.Instance)
+		parent = &treeEntry{node: &Node{Name: guess.Written}, placeholder: true}
+		b.entries[key] = parent
+		b.link(parent, guess)
+	}
+	e.parent = parent
+	parent.node.Children = append(parent.node.Children, e.node)
+}
+
+func (b *treeBuild) unlink(e *treeEntry) {
+	same := func(n *Node) bool { return n == e.node }
+	if e.parent == nil {
+		b.pkg.Nodes = slices.DeleteFunc(b.pkg.Nodes, same)
+		return
+	}
+	e.parent.node.Children = slices.DeleteFunc(e.parent.node.Children, same)
+}
+
+// prune drops placeholders left without an event or a child: guesses a
+// later run replaced.
+func (b *treeBuild) prune() {
+	empty := map[*Node]bool{}
+	for _, e := range b.entries {
+		if e.placeholder && !e.reported {
+			empty[e.node] = true
+		}
+	}
+	if len(empty) > 0 {
+		b.pkg.Nodes = pruneNodes(b.pkg.Nodes, empty)
+	}
+}
+
+func pruneNodes(nodes []*Node, empty map[*Node]bool) []*Node {
+	return slices.DeleteFunc(nodes, func(n *Node) bool {
+		n.Children = pruneNodes(n.Children, empty)
+		return empty[n] && len(n.Children) == 0
+	})
+}
+
+// readSkipReasons gives each skipped node the message its skip gave. The
+// stream cannot tell t.Skip("why") from t.Log("why") before t.SkipNow(): both
+// leave a last logged line. That line is the reason only when calls holds a
+// skip call at its file and line, or when gotest's harness wrote it.
+func readSkipReasons(nodes []*Node, calls map[string]bool) {
+	for _, n := range nodes {
+		if n.Status == StatusSkip {
+			n.SkipReason = lastSkipMessage(n.Output, calls)
+		}
+		readSkipReasons(n.Children, calls)
+	}
+}
+
+func lastSkipMessage(output []string, calls map[string]bool) string {
+	lines := filterOutput(output)
+	for i := len(lines) - 1; i >= 0; i-- {
+		file, line, msg := parseFileLine(lines[i])
+		if file == "" {
+			if i == len(lines)-1 && strings.TrimSpace(lines[i]) == protocol.ExcludedLine {
+				return protocol.ExcludedLine // the runner's, for a suite it never started
 			}
-			return out
+			continue // a message's continuation line
 		}
+		first, _, _ := strings.Cut(msg, "\n")
+		first = strings.TrimSpace(first)
+		if first == "" {
+			return ""
+		}
+		base := filepath.Base(filepath.ToSlash(file))
+		if base == about.PSuite || base == about.PXSuite || calls[fmt.Sprintf("%s:%d", base, line)] {
+			return first
+		}
+		return ""
 	}
-	return segments
+	return ""
 }
 
-func hasDuplicateSuffix(s string) bool {
-	idx := strings.LastIndex(s, "#")
-	if idx < 0 {
-		return false
+// splitRuns tells the instances of each top-level name apart. Under -count
+// go test runs the list once per count, and a twin pair runs internal then
+// external within one pass, so with T = 2 for a twin pair and 1 otherwise,
+// instance k is run (k-1)/T+1 and, under T = 2, external when k is even.
+// A pair is a twin when the source says so, when its second instance
+// carries testing's repeat mark on a child, when both instances hold
+// children and share none (a repeat reruns the same methods), or when the
+// stream holds no first instance (a fragment).
+func splitRuns(nodes []*Node, twin func(name string) bool) {
+	groups := map[string][]*Node{}
+	for _, n := range nodes {
+		groups[n.Name] = append(groups[n.Name], n)
 	}
-	suffix := s[idx+1:]
-	if len(suffix) == 0 {
-		return false
-	}
-	for _, c := range suffix {
-		if c < '0' || c > '9' {
-			return false
+	inst := func(n *Node) int { return max(n.Variant, 1) }
+	for name, group := range groups {
+		byInst := map[int]*Node{}
+		maxInst := 0
+		for _, n := range group {
+			byInst[inst(n)] = n
+			maxInst = max(maxInst, inst(n))
+		}
+		if maxInst < 2 {
+			continue
+		}
+		first, second := byInst[1], byInst[2]
+		t := 1
+		switch {
+		case twin(name), first == nil, second != nil && repeatMarked(second),
+			first != nil && second != nil && len(first.Children) > 0 && len(second.Children) > 0 && !shareChildName(first, second):
+			t = 2
+		}
+		runs := (maxInst + t - 1) / t
+		for _, n := range group {
+			n.External = t == 2 && inst(n)%2 == 0
+			if runs > 1 {
+				n.Run, n.Runs = (inst(n)-1)/t+1, runs
+			}
 		}
 	}
-	return true
 }
 
-// StripDuplicateSuffix removes the "#01" the testing package appends to a
-// subtest whose name repeats among its siblings. The tree shows both under the
-// name the developer wrote, so a tree assembled from a source other than a test
-// stream has to drop the suffix the same way rather than inventing its own rule.
-func StripDuplicateSuffix(s string) string { return stripDuplicateSuffix(s) }
-
-func stripDuplicateSuffix(s string) string {
-	idx := strings.LastIndex(s, "#")
-	if idx <= 0 {
-		return s
-	}
-	suffix := s[idx+1:]
-	for _, c := range suffix {
-		if c < '0' || c > '9' {
-			return s
+// repeatMarked reports whether a direct child of n carries testing's repeat
+// mark (a twin's TestCreate#01) that no sibling lacks under the same name;
+// two t.Run("a") in one test give a and a#01 side by side.
+func repeatMarked(n *Node) bool {
+	plain := map[string]bool{}
+	for _, c := range n.Children {
+		if c.Reported == "" {
+			plain[c.Name] = true
 		}
 	}
-	return s[:idx]
+	for _, c := range n.Children {
+		if c.Reported != "" && !plain[c.Name] {
+			return true
+		}
+	}
+	return false
+}
+
+func shareChildName(a, b *Node) bool {
+	names := map[string]bool{}
+	for _, c := range a.Children {
+		names[c.Name] = true
+	}
+	for _, c := range b.Children {
+		if names[c.Name] {
+			return true
+		}
+	}
+	return false
+}
+
+// underBenchmark reports whether e or a node above it is a benchmark.
+func (e *treeEntry) underBenchmark() bool {
+	for ; e != nil; e = e.parent {
+		if isBenchmarkName(e.node.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// declare gives each node what source declares at its written levels.
+func declare(nodes []*Node, levels []string, lookup func([]string) Declaration) {
+	for _, n := range nodes {
+		own := append(slices.Clip(levels), n.Name)
+		d := lookup(own)
+		n.Vocab, n.SourceLabel = d.Vocab, d.Label
+		declare(n.Children, own, lookup)
+	}
+}
+
+// verdictOver is the status held once next is reported over had: a fail
+// stands, whichever came last, so runs appended into one stream read as
+// their failed one.
+func verdictOver(had, next Status) Status {
+	if had == StatusFail {
+		return had
+	}
+	return next
+}
+
+// FailBranches fails every node a failure beneath it reached, and the package
+// when any node failed, as go test fails a test with its subtest. A stream
+// composed from several runs can hold a parent's pass over a child's newer
+// fail; every renderer and the exit code then read the same verdict. A skip
+// stays where it was reported.
+func FailBranches(pkg *Package) {
+	for _, n := range pkg.Nodes {
+		if failBranch(n) {
+			pkg.Status = StatusFail
+		}
+	}
+}
+
+func failBranch(n *Node) bool {
+	failed := n.Status == StatusFail
+	for _, c := range n.Children {
+		if failBranch(c) {
+			failed = true
+		}
+	}
+	if failed {
+		n.Status = StatusFail
+	}
+	return failed
 }
 
 // isBenchmarkName reports whether name is a Go benchmark identifier:
@@ -440,47 +784,126 @@ func isBenchmarkName(name string) bool {
 	return !unicode.IsLower(r)
 }
 
-var benchLineRe = regexp.MustCompile(`^Benchmark\S+?(?:-\d+)?\s+(\d+)\s+([\d.]+) ns/op(?:\s+(\d+) B/op)?(?:\s+(\d+) allocs/op)?`)
-
-// parseBenchOutput parses a go test benchmark result line, e.g.:
+// BenchLine is a go test benchmark result line, read whole:
 //
-//	BenchmarkFoo-8   	    1201	     985.2 ns/op	      24 B/op	       3 allocs/op
+//	BenchmarkFoo/sub-8   	    1201	     985.2 ns/op	   4.500 widgets/op	      24 B/op	       3 allocs/op
 //
-// B/op and allocs/op are optional (absent unless -benchmem is set).
-func parseBenchOutput(line string) (iters int, nsPerOp float64, bPerOp, allocsPerOp int64, ok bool) {
-	m := benchLineRe.FindStringSubmatch(strings.TrimSpace(line))
-	if m == nil {
-		return 0, 0, 0, 0, false
-	}
-	iters, err := strconv.Atoi(m[1])
-	if err != nil {
-		return 0, 0, 0, 0, false
-	}
-	nsPerOp, err = strconv.ParseFloat(m[2], 64)
-	if err != nil {
-		return 0, 0, 0, 0, false
-	}
-	if m[3] != "" {
-		bPerOp, _ = strconv.ParseInt(m[3], 10, 64)
-	}
-	if m[4] != "" {
-		allocsPerOp, _ = strconv.ParseInt(m[4], 10, 64)
-	}
-	return iters, nsPerOp, bPerOp, allocsPerOp, true
+// After the name and the iteration count come "<value> <unit>" pairs in
+// whatever order go test prints them: ns/op first, then MB/s and the metrics
+// the benchmark reported, then B/op and allocs/op when memory is reported.
+// The three the renderers know have fields of their own; the rest are Metrics.
+type BenchLine struct {
+	Name  string // the benchmark's full name without the GOMAXPROCS suffix
+	Procs int    // the GOMAXPROCS suffix, 0 when the line carries none
+	// Reported is the name as the line gives it, a suffix included. Alone a
+	// line cannot say whether a trailing "-1024" is a suffix or the name's.
+	Reported    string
+	Iterations  int
+	NsPerOp     float64
+	BytesPerOp  int64
+	AllocsPerOp int64
+	Metrics     map[string]float64
 }
 
-// scanBenchOutput joins a node's accumulated output events back into a
-// single stream and re-splits it on "\n" before scanning for a bench result
-// line, so a line split mid-token across two output events (as test2json
-// may produce under real pipe timing) is still parsed correctly.
-func scanBenchOutput(output []string) (iters int, nsPerOp float64, bPerOp, allocsPerOp int64, ok bool) {
-	joined := strings.Join(output, "")
-	for _, line := range strings.Split(joined, "\n") {
-		if iters, nsPerOp, bPerOp, allocsPerOp, ok = parseBenchOutput(line); ok {
-			return
+var benchNameRe = regexp.MustCompile(`^(Benchmark\S*?)(?:-(\d+))?$`)
+
+// ParseBenchLine reads a benchmark result line. A line is one only when it
+// starts with a benchmark name and carries an iteration count. go test leaves
+// out ns/op when a sample measured no time, as a coarse clock can.
+func ParseBenchLine(line string) (BenchLine, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 2 || len(fields)%2 != 0 {
+		return BenchLine{}, false
+	}
+	m := benchNameRe.FindStringSubmatch(fields[0])
+	if m == nil {
+		return BenchLine{}, false
+	}
+	iters, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return BenchLine{}, false
+	}
+	out := BenchLine{Name: m[1], Reported: fields[0], Iterations: iters}
+	if m[2] != "" {
+		out.Procs, _ = strconv.Atoi(m[2])
+	}
+	for k := 2; k < len(fields); k += 2 {
+		value, err := strconv.ParseFloat(fields[k], 64)
+		if err != nil {
+			return BenchLine{}, false
+		}
+		switch unit := fields[k+1]; unit {
+		case "ns/op":
+			out.NsPerOp = value
+		case "B/op":
+			out.BytesPerOp = int64(value)
+		case "allocs/op":
+			out.AllocsPerOp = int64(value)
+		default:
+			if out.Metrics == nil {
+				out.Metrics = map[string]float64{}
+			}
+			out.Metrics[unit] = value
 		}
 	}
-	return 0, 0, 0, 0, false
+	return out, true
+}
+
+// benchScan finds a benchmark's result line in output that arrives in
+// chunks. test2json's output events are not line-aligned: under real pipe
+// timing a result line can arrive split mid-token across two of them, so
+// only whole lines are read, and what follows the last newline waits for the
+// next chunk. Each chunk is read once.
+type benchScan struct {
+	partial string
+	found   bool
+}
+
+// read takes the next chunk of the node's output.
+func (b *benchScan) read(node *Node, chunk string) {
+	if b.found {
+		return
+	}
+	b.partial += chunk
+	for !b.found {
+		line, rest, whole := strings.Cut(b.partial, "\n")
+		if !whole {
+			return
+		}
+		b.partial = rest
+		b.parse(node, line)
+	}
+}
+
+// end reads what the output left behind its last newline.
+func (b *benchScan) end(node *Node) {
+	if !b.found {
+		b.parse(node, b.partial)
+	}
+}
+
+func (b *benchScan) parse(node *Node, line string) {
+	result, ok := ParseBenchLine(line)
+	if !ok {
+		return
+	}
+	b.found = true
+	node.Iterations = result.Iterations
+	node.NsPerOp = result.NsPerOp
+	node.BytesPerOp = result.BytesPerOp
+	node.AllocsPerOp = result.AllocsPerOp
+	node.Metrics = result.Metrics
+	node.Procs = result.Procs
+	if result.Reported == node.Name || strings.HasSuffix(result.Reported, "/"+node.Name) {
+		// The line gives the node's own name: it carries no suffix.
+		node.Procs = 0
+	}
+	// go test's own -json encoder never emits a "pass" event for a
+	// benchmark (see ActionBench doc comment); reaching a parsed ns/op line
+	// is the only success signal a real benchmark run ever produces.
+	if node.Status == StatusNone {
+		node.Status = StatusPass
+	}
 }
 
 func CollectStats(packages []*Package) Stats {
@@ -488,6 +911,9 @@ func CollectStats(packages []*Package) Stats {
 	for _, pkg := range packages {
 		if PkgFailedOnItsOwn(pkg) {
 			s.FailedPackages++
+		}
+		if pkg.Freshness == FreshStale {
+			s.Stale++
 		}
 		for _, n := range pkg.Nodes {
 			collectStats(n, &s, n.Kind == KindTest)
@@ -514,8 +940,20 @@ func PkgFailedOnItsOwn(pkg *Package) bool {
 }
 
 func collectStats(n *Node, s *Stats, inStdlib bool) {
+	collectStatsUnder(n, s, inStdlib, false)
+}
+
+// collectStatsUnder is collectStats below an excluded node when excluded.
+func collectStatsUnder(n *Node, s *Stats, inStdlib, excluded bool) {
+	excluded = excluded || n.Excluded
 	if n.Kind == KindBenchmark && len(n.Children) == 0 {
 		s.Benchmarks++
+		return
+	}
+	if n.Kind == KindFuzz {
+		// One verdict per target; its seeds are evidence, not behaviors.
+		s.Fuzzers++
+		countVerdict(n, s)
 		return
 	}
 	if n.Kind == KindSuite {
@@ -538,21 +976,82 @@ func collectStats(n *Node, s *Stats, inStdlib bool) {
 		} else {
 			s.Behaviors++
 		}
-		switch n.Status {
-		case StatusPass:
-			s.Passed++
-		case StatusFail:
-			s.Failed++
-		case StatusSkip:
-			s.Skipped++
-		}
+		countVerdict(n, s)
+		countAssertions(n, s, excluded)
 	}
 	for _, c := range n.Children {
-		collectStats(c, s, inStdlib)
+		collectStatsUnder(c, s, inStdlib, excluded)
 	}
 }
 
+// countAssertions counts a leaf as vacuous, as asserting by other means and
+// as excluded.
+func countAssertions(n *Node, s *Stats, excluded bool) {
+	if n.Vacuous() {
+		s.Vacuous++
+	}
+	if n.AssertsBy != "" {
+		s.AssertsBy++
+	}
+	if excluded {
+		s.Excluded++
+	}
+}
+
+// countVerdict counts a leaf or a fuzz target by its verdict; one the stream
+// gave none counts as not run, so the buckets add up to what was counted.
+func countVerdict(n *Node, s *Stats) {
+	switch {
+	case n.NotRun || n.Status == StatusNone:
+		s.NotRun++
+	case n.Status == StatusPass:
+		s.Passed++
+	case n.Status == StatusFail:
+		s.Failed++
+	case n.Status == StatusSkip:
+		s.Skipped++
+	}
+}
+
+// readAttr reads the attributes the runtime reports on a leaf; others are
+// left alone.
+func readAttr(n *Node, key, value string) {
+	switch key {
+	case protocol.AttrAssertions:
+		if v, err := strconv.Atoi(value); err == nil && v >= 0 {
+			n.Assertions = &v
+		}
+	case protocol.AttrAssertsBy:
+		n.AssertsBy = value
+	}
+}
+
+// Vacuous reports a leaf that passed having made no assertion, with no
+// other means declared. A count the runtime did not report is unknown,
+// never zero, so such a leaf is not vacuous.
+func (n *Node) Vacuous() bool {
+	return n.Status == StatusPass && len(n.Children) == 0 && !n.NotRun &&
+		n.Kind != KindBenchmark && n.Kind != KindFuzz &&
+		n.Assertions != nil && *n.Assertions == 0 && n.AssertsBy == ""
+}
+
+// noVerdict reports a leaf the stream gave no verdict: it counts as not run
+// and shows no duration.
+func noVerdict(n *Node) bool {
+	return n.NotRun || (len(n.Children) == 0 && n.Status == StatusNone)
+}
+
 func classify(n *Node, topLevel bool) {
+	classifyUnder(n, topLevel, KindUnknown)
+}
+
+// classifyUnder is classify for a node whose parent has the given kind. A
+// nested name is a suite or a fixture only directly under a fixture: under a
+// suite, a method or a block it is a label, whatever it ends in.
+func classifyUnder(n *Node, topLevel bool, parent NodeKind) {
+	if n.Kind == KindFuzz {
+		return // shaped by attachFuzzWrappers, children included
+	}
 	name := n.Name
 
 	if topLevel {
@@ -601,11 +1100,11 @@ func classify(n *Node, topLevel bool) {
 			n.Display = strings.TrimPrefix(name, protocol.PrefixBenchmark)
 		case strings.HasPrefix(name, "Test"):
 			n.Kind = KindMethod
-			n.Display = strings.TrimPrefix(name, "Test")
-		case strings.HasSuffix(name, protocol.SuffixFixture) && !strings.HasSuffix(name, protocol.SuffixTestSuite):
+			n.Display = strings.TrimPrefix(strings.TrimPrefix(name, "Test"), "_")
+		case parent == KindFixture && strings.HasSuffix(name, protocol.SuffixFixture) && !strings.HasSuffix(name, protocol.SuffixTestSuite):
 			n.Kind = KindFixture
 			n.Display = strings.TrimSuffix(name, protocol.SuffixFixture)
-		case strings.HasSuffix(name, protocol.SuffixTestSuite):
+		case parent == KindFixture && strings.HasSuffix(name, protocol.SuffixTestSuite):
 			n.Kind = KindSuite
 			n.Display = strings.TrimSuffix(name, protocol.SuffixTestSuite)
 		default:
@@ -626,15 +1125,23 @@ func classify(n *Node, topLevel bool) {
 	}
 
 	for _, c := range n.Children {
-		classify(c, false)
+		if n.Kind == KindBenchmark {
+			classifySubBenchmark(c)
+		} else {
+			classifyUnder(c, false, n.Kind)
+		}
 	}
 }
 
-// splitTestPath splits a go test -json Test field into subtest segments.
-// Go uses "/" as the subtest separator, but description strings may contain
-// "/" too (e.g. "https:// URI"). We treat consecutive slashes as literal
-// characters within a segment rather than multiple separators.
-func splitTestPath(path string) []string { return protocol.SplitTestPath(path) }
+// classifySubBenchmark shapes a node b.Run opened under a benchmark: a
+// benchmark itself, shown under the name it was given, whatever it looks like.
+func classifySubBenchmark(n *Node) {
+	n.Kind = KindBenchmark
+	n.Display = n.Name
+	for _, c := range n.Children {
+		classifySubBenchmark(c)
+	}
+}
 
 // failedOnItsOwn reports whether an interior node carries a verdict of its own:
 // a suite whose AfterAll failed, a test method that blew its configured
@@ -850,3 +1357,63 @@ func ClassifyRoots(nodes []*Node) {
 		classify(n, true)
 	}
 }
+
+// attachFuzzWrappers re-homes every generated Fuzz<Suite>_<Method> wrapper
+// under its suite: the wrapper is a top-level test only because Go's engine
+// needs one symbol per target, while the specification it belongs to is
+// the suite's. A suite that did not run (a -run filter, a fuzz-only
+// package) is synthesized so the target still has a home; its verdict is
+// its children's.
+func attachFuzzWrappers(pkg *Package) {
+	suites := map[string]*Node{}
+	for _, n := range pkg.Nodes {
+		if strings.HasSuffix(n.Name, protocol.SuffixTestSuite) && strings.HasPrefix(n.Name, "Test") && n.Variant < 2 {
+			suites[n.Name] = n
+		}
+	}
+	var kept []*Node
+	var synthesized []*Node
+	for _, n := range pkg.Nodes {
+		suiteType, method, ok := protocol.SplitFuzzWrapper(n.Name)
+		if !ok || n.Variant >= 2 {
+			kept = append(kept, n)
+			continue
+		}
+		suiteName := "Test" + suiteType
+		suite := suites[suiteName]
+		if suite == nil {
+			suite = &Node{Name: suiteName, Status: StatusPass, Start: n.Start, End: n.End}
+			suites[suiteName] = suite
+			synthesized = append(synthesized, suite)
+			kept = append(kept, suite)
+		}
+		if suite.synthesized() && n.Status == StatusFail {
+			suite.Status = StatusFail
+		}
+		n.Kind = KindFuzz
+		n.Name = method
+		n.Display = strings.TrimPrefix(method, protocol.PrefixFuzz)
+		for _, c := range n.Children {
+			c.Kind = KindBlock
+			c.Display = c.Name
+			if rest, ok := strings.CutPrefix(c.Name, "seed#"); ok {
+				if i, err := strconv.Atoi(rest); err == nil {
+					c.Display = fmt.Sprintf("seed #%d", i+1)
+				}
+			}
+		}
+		suite.Children = append(suite.Children, n)
+	}
+	for _, suite := range synthesized {
+		for _, c := range suite.Children {
+			if c.Status == StatusFail {
+				suite.Status = StatusFail
+			}
+		}
+	}
+	pkg.Nodes = kept
+}
+
+// synthesized reports whether the node was created by attachFuzzWrappers
+// rather than by an event: it has no start time of its own.
+func (n *Node) synthesized() bool { return n.Start.IsZero() && n.Duration == 0 && len(n.Output) == 0 }

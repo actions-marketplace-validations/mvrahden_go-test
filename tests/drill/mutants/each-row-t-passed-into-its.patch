@@ -1,0 +1,16 @@
+Expect: eachfailing: an It in a row went on past its failure
+Judge: ./tests/canary CanaryTestSuite/TestEachRowsGoOnPastAFailure
+Clause: when an It runs on an Each row's T → an assertion that fails in its body ends the It there, and the row goes on
+--- a/pkg/gotest/t.go
++++ b/pkg/gotest/t.go
+@@ -166,7 +166,9 @@
+ 	by := t.declared()
+ 	t.t.Run(description, func(tt *testing.T) {
+ 		openCensus(tt, by)
+-		execTestFn(testFn, t.sub(tt))
++		it := t.sub(tt)
++		it.soft = t.soft
++		execTestFn(testFn, it)
+ 	})
+ }
+ 

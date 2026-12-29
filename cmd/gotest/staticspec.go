@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 
 	"golang.org/x/tools/go/packages"
 
@@ -37,7 +39,7 @@ func buildStaticSpec(loadResults []*gotestgen.LoadResult, broken []gotestgen.Bro
 	collector := gotestgen.NewCollector()
 
 	for _, lr := range loadResults {
-		pkgNode := &gotestspec.Package{Path: lr.PkgPath}
+		pkgNode := &gotestspec.Package{Path: lr.PkgPath, Dir: lr.PkgDir}
 
 		for _, pkg := range []*packages.Package{lr.Ptest, lr.Pxtest} {
 			if pkg == nil {
@@ -57,6 +59,12 @@ func buildStaticSpec(loadResults []*gotestgen.LoadResult, broken []gotestgen.Bro
 				if suiteNode == nil {
 					continue
 				}
+				if pkg == lr.Pxtest {
+					suiteNode.External = true
+					if hasSuiteNamed(pkgNode.Nodes, suiteNode.Name) {
+						suiteNode.Variant = 2
+					}
+				}
 				pkgNode.Nodes = append(pkgNode.Nodes, suiteNode)
 				notes = append(notes, suiteNotes...)
 			}
@@ -67,6 +75,7 @@ func buildStaticSpec(loadResults []*gotestgen.LoadResult, broken []gotestgen.Bro
 				return pkgNode.Nodes[a].Name < pkgNode.Nodes[b].Name
 			})
 			gotestspec.ClassifyRoots(pkgNode.Nodes)
+			carryExcluded(pkgNode.Nodes)
 			out = append(out, pkgNode)
 		}
 	}
@@ -75,19 +84,56 @@ func buildStaticSpec(loadResults []*gotestgen.LoadResult, broken []gotestgen.Bro
 	return out, notes
 }
 
+// hasSuiteNamed reports whether nodes holds an internal suite of that name:
+// the external suite of the same name is then the run's second.
+func hasSuiteNamed(nodes []*gotestspec.Node, name string) bool {
+	for _, n := range nodes {
+		if !n.External && n.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// carryExcluded carries an excluded suite's or method's flag down to every
+// block under it: a reader of one node must not take a parked behavior for a
+// live one.
+func carryExcluded(nodes []*gotestspec.Node) {
+	for _, n := range nodes {
+		if n.Excluded {
+			markExcluded(n.Children)
+			continue
+		}
+		carryExcluded(n.Children)
+	}
+}
+
+func markExcluded(nodes []*gotestspec.Node) {
+	for _, n := range nodes {
+		n.Excluded = true
+		markExcluded(n.Children)
+	}
+}
+
 func staticSuiteNode(suite *gotestast.TestSuiteSpec) (*gotestspec.Node, []string) {
 	var notes []string
 
 	// The runtime tree keys suites by the generated entrypoint name, so the
-	// static tree has to use the identical one to line up with it.
-	node := &gotestspec.Node{Name: "Test" + suite.Identifier()}
+	// static tree has to use the identical one to line up with it. Positions
+	// are the ones gotest discover gives the same nodes.
+	fset := suite.Package().Fset
+	pos := fset.Position(suite.TypeSpecPos())
+	node := &gotestspec.Node{Name: "Test" + suite.Identifier(), File: filepath.Base(pos.Filename), Line: pos.Line}
 
 	for _, method := range suite.TestCases() {
 		methodName := method.Identifier()
-		methodNode := &gotestspec.Node{Name: methodName}
+		mPos := fset.Position(method.Pos())
+		file := filepath.Base(mPos.Filename)
+		methodNode := &gotestspec.Node{Name: methodName, File: file, Line: mPos.Line}
 
 		spec := suite.BehaviorsOf(method)
-		methodNode.Children = staticBehaviorNodes(spec.Behaviors)
+		// A method's behaviors are read from its body, so they share its file.
+		methodNode.Children = staticBehaviorNodes(spec.Behaviors, file)
 		if !spec.Complete {
 			// Carried on the node, not only on stderr: a spec written to a file
 			// or piped as JSON has to state its own limits, or the reader has
@@ -99,23 +145,34 @@ func staticSuiteNode(suite *gotestast.TestSuiteSpec) (*gotestspec.Node, []string
 		}
 		node.Children = append(node.Children, methodNode)
 	}
+	// Fuzz targets are properties the suite states; they sit beside its
+	// examples, named as the run tree names them.
+	for _, fz := range suite.Fuzzers() {
+		fPos := fset.Position(fz.Pos())
+		node.Children = append(node.Children, &gotestspec.Node{
+			Kind:    gotestspec.KindFuzz,
+			Name:    fz.Identifier(),
+			Display: strings.TrimPrefix(fz.Identifier(), "Fuzz"),
+			File:    filepath.Base(fPos.Filename),
+			Line:    fPos.Line,
+		})
+	}
 
 	return node, notes
 }
 
-func staticBehaviorNodes(behaviors []*gotestast.Behavior) []*gotestspec.Node {
+func staticBehaviorNodes(behaviors []*gotestast.Behavior, file string) []*gotestspec.Node {
 	var out []*gotestspec.Node
 	for _, b := range behaviors {
-		// The behavior carries the exact go test segment, "#01" and all,
-		// because that is what an observed result is keyed by. The tree shows
-		// duplicates under the name the developer wrote, so it drops the
-		// suffix here exactly as the stream parser does.
+		// The tree shows duplicates under the name the developer wrote.
 		node := &gotestspec.Node{
-			Name:        gotestspec.StripDuplicateSuffix(b.Name),
+			Name:        b.Written(),
 			Vocab:       vocabOf(b.Kind),
 			SourceLabel: b.Display,
+			File:        file,
+			Line:        b.Line,
 		}
-		node.Children = staticBehaviorNodes(b.Children)
+		node.Children = staticBehaviorNodes(b.Children, file)
 		out = append(out, node)
 	}
 	return out
@@ -124,17 +181,18 @@ func staticBehaviorNodes(behaviors []*gotestast.Behavior) []*gotestspec.Node {
 // runStaticSpec renders the specification from source without running the
 // suites. Nothing carries a verdict, because nothing executed; the exit code
 // reports only whether the source could be read.
-func runStaticSpec(ownArgs, goTestArgs []string, projectConfig *config.ProjectConfig, format, output string, noColor bool) int {
-	cfg, err := parseExecFlags(ownArgs, goTestArgs, projectConfig)
+func runStaticSpec(own OwnFlags, goTestArgs []string, projectConfig *config.ProjectConfig, format, output string, noColor bool) int {
+	cfg, err := parseExecFlags(own, goTestArgs, projectConfig)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "FAIL: %s\n", err)
 		return 2
 	}
 
 	classified := gotestrunner.ClassifyGoTestArgs(cfg.GoTestArgs)
-	loadFlags := gotestrunner.StripCoverBuildFlags(classified.BuildFlags)
+	loadFlags := gotestrunner.StripNonLoadFlags(classified.BuildFlags)
 
-	loaded, broken, err := gotestgen.LoadPackagesForDiscovery(cfg.PackagePatterns, loadFlags)
+	pkgs, err := loadRunPackages(cfg.PackagePatterns, loadFlags)
+	loaded, broken := pkgs.Loaded, pkgs.Broken
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "FAIL: %s\n", err)
 		return 2
@@ -161,11 +219,11 @@ func runStaticSpec(ownArgs, goTestArgs []string, projectConfig *config.ProjectCo
 
 	switch format {
 	case "md", "markdown":
-		gotestspec.RenderMarkdown(w, tree, renderOpts...)
+		gotestspec.RenderMarkdown(w, tree, append(renderOpts, reportOptions(liveRun)...)...)
 	case "json":
-		gotestspec.RenderJSON(w, tree)
+		gotestspec.RenderJSON(w, tree, gotestspec.WithoutVerdicts())
 	default:
-		gotestspec.RenderTerminal(w, tree, renderOpts...)
+		gotestspec.RenderTerminal(w, tree, append(renderOpts, terminalOptions(w, liveRun)...)...)
 	}
 
 	// Behaviors the walker could not enumerate are reported rather than

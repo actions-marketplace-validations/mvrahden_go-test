@@ -6,12 +6,13 @@ import (
 	"path/filepath"
 
 	. "github.com/mvrahden/go-test/cmd/gotest"
+	"github.com/mvrahden/go-test/internal/gotestspec"
 	"github.com/mvrahden/go-test/pkg/gotest"
 )
 
 // LintGitHubTestSuite covers the GitHub-annotation mode of the lint
 // subcommand: arming, rendering, step summary, and driver fallback.
-// Not parallel: Setenv is incompatible with parallel subtests.
+// Sequential: Setenv.
 type LintGitHubTestSuite struct{}
 
 // writeLintProbe materializes a one-file module whose stdlib-style test
@@ -32,6 +33,14 @@ func (s *LintGitHubTestSuite) TestArming(t *gotest.T) {
 		w.It("arms with --github", func(it *gotest.T) {
 			gotest.True(it, ExportLintGitHubArmed([]string{"--github", "./..."}))
 		})
+
+		w.It("arms with --github=true", func(it *gotest.T) {
+			gotest.True(it, ExportLintGitHubArmed([]string{"--github=true", "./..."}))
+		})
+
+		w.It("stays off with --github=false", func(it *gotest.T) {
+			gotest.False(it, ExportLintGitHubArmed([]string{"--github=false", "./..."}))
+		})
 	})
 
 	t.When("inside GitHub Actions", func(w *gotest.T) {
@@ -40,12 +49,52 @@ func (s *LintGitHubTestSuite) TestArming(t *gotest.T) {
 		w.It("auto-arms without the flag", func(it *gotest.T) {
 			gotest.True(it, ExportLintGitHubArmed([]string{"./..."}))
 		})
+
+		w.It("stays off with --github=false", func(it *gotest.T) {
+			gotest.False(it, ExportLintGitHubArmed([]string{"--github=false", "./..."}))
+		})
+
+		w.It("lets the last flag decide", func(it *gotest.T) {
+			gotest.True(it, ExportLintGitHubArmed([]string{"--github=false", "--github", "./..."}))
+		})
+	})
+}
+
+func (s *LintGitHubTestSuite) TestAnnotationPaths(t *gotest.T) {
+	base := filepath.Join(string(filepath.Separator), "w")
+	t.When("a file lies under the base", func(w *gotest.T) {
+		w.It("is named relative to it, a directory starting with two dots included", func(it *gotest.T) {
+			gotest.Equal(it, "..cache/a.go", ExportRelPath(base, filepath.Join(base, "..cache", "a.go")))
+		})
+	})
+	t.When("a file lies outside the base", func(w *gotest.T) {
+		w.It("is named by its own path", func(it *gotest.T) {
+			outside := filepath.Join(string(filepath.Separator), "x", "a.go")
+			gotest.Equal(it, outside, ExportRelPath(base, outside))
+		})
+	})
+}
+
+func (s *LintGitHubTestSuite) TestStepSummaryCells(t *gotest.T) {
+	t.When("a finding holds Markdown syntax", func(w *gotest.T) {
+		summaryPath := filepath.Join(w.TempDir(), "step_summary.md")
+		w.Setenv("GITHUB_STEP_SUMMARY", summaryPath)
+		ExportAppendLintStepSummary([]gotestspec.Annotation{{
+			Title: "rule|x", File: "a<b>.go", Line: 3, Message: "want `x` | <i>y</i>\nnext",
+		}})
+		content, err := os.ReadFile(summaryPath) //nolint:gosec // G304: path built in this test
+		gotest.NoError(w, err)
+
+		w.It("keeps the finding one row of three cells, as text", func(it *gotest.T) {
+			gotest.Contains(it, string(content), "| rule\\|x | a&lt;b&gt;.go:3 | want \\`x\\` \\| &lt;i&gt;y&lt;/i&gt; next |\n")
+		})
 	})
 }
 
 func (s *LintGitHubTestSuite) TestGitHubMode(t *gotest.T) {
 	t.When("the target has findings", func(w *gotest.T) {
 		w.Setenv("GOWORK", "off")
+		w.Setenv("GITHUB_WORKSPACE", "") // paths relative to the run's directory
 		summaryPath := filepath.Join(w.TempDir(), "step_summary.md")
 		w.Setenv("GITHUB_STEP_SUMMARY", summaryPath)
 		dir := w.TempDir()
@@ -116,7 +165,7 @@ func (s *LintGitHubTestSuite) TestGitHubMode(t *gotest.T) {
 
 	t.When("an unsupported driver flag is present", func(w *gotest.T) {
 		var stdout, stderr bytes.Buffer
-		_, ok := ExportRunLintGitHub(&stdout, &stderr, "", []string{"-json", "./..."})
+		_, ok := ExportRunLintGitHub(&stdout, &stderr, "", []string{"-debug=v", "./..."})
 
 		w.It("defers to the singlechecker driver", func(it *gotest.T) {
 			gotest.False(it, ok)

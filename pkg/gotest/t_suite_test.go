@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/mvrahden/go-test/pkg/gotest"
+	"github.com/mvrahden/go-test/pkg/gotestruntime"
 )
 
 // TTestSuite tests the T wrapper: context access and fallback to the
@@ -13,13 +14,15 @@ import (
 type TTestSuite struct{}
 
 func (s *TTestSuite) SuiteConfig() gotest.SuiteConfig {
-	return gotest.SuiteConfig{Parallel: true}
+	cfg := gotest.DefaultSuiteConfig()
+	cfg.Parallel = true
+	return cfg
 }
 
 func (s *TTestSuite) TestNewTWithDeadline(t *gotest.T) {
 	t.When("a deadline is set", func(w *gotest.T) {
 		w.It("sets the context deadline", func(it *gotest.T) {
-			tt := gotest.NewTWithDeadline(it.T(), 5*time.Second)
+			tt := gotest.NewTWithDeadline(it, 5*time.Second)
 			deadline, ok := tt.Context().Deadline()
 			gotest.True(it, ok)
 			remaining := time.Until(deadline)
@@ -27,13 +30,21 @@ func (s *TTestSuite) TestNewTWithDeadline(t *gotest.T) {
 		})
 
 		w.It("cancels the context on timeout", func(it *gotest.T) {
-			tt := gotest.NewTWithDeadline(it.T(), 10*time.Millisecond)
+			tt := gotest.NewTWithDeadline(it, 10*time.Millisecond)
 			<-tt.Context().Done()
 			gotest.ErrorIs(it, tt.Context().Err(), context.DeadlineExceeded)
 		})
 
 		w.It("preserves the original testing.T", func(it *gotest.T) {
-			tt := gotest.NewTWithDeadline(it.T(), 1*time.Second)
+			tt := gotest.NewTWithDeadline(it, 1*time.Second)
+			gotest.Equal(it, it.T(), tt.T())
+		})
+
+		w.It("accepts a *testing.T as well, deriving from its context", func(it *gotest.T) {
+			tt := gotest.NewTWithDeadline(it.T(), time.Hour)
+			deadline, ok := tt.Context().Deadline()
+			gotest.True(it, ok)
+			gotest.Greater(it, time.Until(deadline), 59*time.Minute)
 			gotest.Equal(it, it.T(), tt.T())
 		})
 	})
@@ -67,6 +78,22 @@ func (s *TTestSuite) TestNewTWithContext(t *gotest.T) {
 			gotest.NoError(it, tt.Context().Err())
 		})
 	})
+
+	t.When("given a benchmark's B", func(w *gotest.T) {
+		w.It("reports the context, nils T() and routes helpers through the B", func(it *gotest.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			res := testing.Benchmark(func(b *testing.B) {
+				tt := gotest.NewTWithContext(b, ctx)
+				gotest.Equal(it, ctx, tt.Context())
+				gotest.Zero(it, tt.T())
+				gotest.NotEmpty(it, tt.TempDir())
+				for b.Loop() {
+				}
+			})
+			gotest.Greater(it, res.N, 0)
+		})
+	})
 }
 
 func (s *TTestSuite) TestTContext(t *gotest.T) {
@@ -82,7 +109,7 @@ func (s *TTestSuite) TestTContext(t *gotest.T) {
 		w.It("falls back to testing.T.Context()", func(it *gotest.T) {
 			tt := gotest.NewT(it.T())
 			gotest.Zero(it, gotest.ExportTCtx(tt))
-			gotest.Equal(it, it.T().Context(), tt.Context())
+			gotest.Equal(it, it.T().Context(), tt.Context()) //nolint:t-escape // the stdlib context is what NewT falls back to
 		})
 	})
 }
@@ -90,7 +117,7 @@ func (s *TTestSuite) TestTContext(t *gotest.T) {
 func (s *TTestSuite) TestNestedBehaviorContext(t *gotest.T) {
 	t.When("the enclosing T carries a deadline", func(w *gotest.T) {
 		w.It("propagates it into When, It and Each", func(it *gotest.T) {
-			outer := gotest.NewTWithDeadline(it.T(), time.Hour)
+			outer := gotest.NewTWithDeadline(it, time.Hour)
 			outerDeadline, ok := outer.Context().Deadline()
 			gotest.True(it, ok)
 
@@ -119,7 +146,7 @@ func (s *TTestSuite) TestNestedBehaviorContext(t *gotest.T) {
 		})
 
 		w.It("still ends the nested context with the nested subtest", func(it *gotest.T) {
-			outer := gotest.NewTWithDeadline(it.T(), time.Hour)
+			outer := gotest.NewTWithDeadline(it, time.Hour)
 
 			var nested context.Context
 			outer.It("nested it", func(ni *gotest.T) {
@@ -144,10 +171,10 @@ func (s *TTestSuite) TestNestedBehaviorContext(t *gotest.T) {
 	})
 }
 
-func (s *TTestSuite) TestNewTFromTB(t *gotest.T) {
+func (s *TTestSuite) TestBenchmarkHookT(t *gotest.T) {
 	t.It("routes helpers through the TB and nils T()", func(it *gotest.T) {
 		res := testing.Benchmark(func(b *testing.B) {
-			tb := gotest.NewTFromTB(b)
+			tb := gotestruntime.EachT(b)
 			gotest.Zero(it, tb.T())
 			gotest.NotZero(it, tb.Context())
 			gotest.Equal(it, "recovered", func() (r string) {
@@ -163,5 +190,49 @@ func (s *TTestSuite) TestNewTFromTB(t *gotest.T) {
 			}
 		})
 		gotest.Greater(it, res.N, 0)
+	})
+}
+
+func (s *TTestSuite) TestName(t *gotest.T) {
+	t.When("a test method asks its T for its name", func(w *gotest.T) {
+		w.It("is the name testing gave the test", func(it *gotest.T) {
+			gotest.Equal(it, it.T().Name(), it.Name()) //nolint:t-escape // the test compares the escape's name with the wrapper's
+			gotest.Regexp(it, "/is_the_name_testing_gave_the_test$", it.Name())
+		})
+	})
+	t.When("a hook under a benchmark asks its T for its name", func(w *gotest.T) {
+		w.It("is the benchmark's name", func(it *gotest.T) {
+			var got string
+			testing.Benchmark(func(b *testing.B) {
+				got = gotestruntime.EachT(namedB{b}).Name()
+				for b.Loop() {
+				}
+			})
+			gotest.Equal(it, "BenchmarkNamed", got)
+		})
+	})
+}
+
+// namedB is a benchmark's B under a name of its own: testing.Benchmark names
+// none.
+type namedB struct{ *testing.B }
+
+func (namedB) Name() string { return "BenchmarkNamed" }
+
+type deadlineKey struct{}
+
+// The deadline T descends from the suite's context, not from testing's: what
+// the suite carries, and what cancels it, reaches the tighter budget too.
+func (s *TTestSuite) TestNewTWithDeadlineDerivesFromTheSuite(t *gotest.T) {
+	t.When("the suite's context carries a value and is cancelled", func(w *gotest.T) {
+		parent, cancel := context.WithCancel(context.WithValue(w.Context(), deadlineKey{}, "carried"))
+		defer cancel()
+		suite := gotest.NewTWithContext(w.T(), parent)
+		tight := gotest.NewTWithDeadline(suite, time.Hour)
+		w.It("the tighter T sees the value and ends with the suite", func(it *gotest.T) {
+			gotest.Equal(it, "carried", tight.Context().Value(deadlineKey{}))
+			cancel()
+			gotest.ErrorIs(it, tight.Context().Err(), context.Canceled)
+		})
 	})
 }

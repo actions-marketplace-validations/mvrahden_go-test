@@ -37,13 +37,46 @@ inputs:
     description: "Baseline JSON file to compare benchmarks against (gotest bench --against)"
     required: false
   bench-gate:
-    description: "Fail the run if any benchmark regresses by more than this percent (gotest bench --gate)"
+    description: "Fail the run if any benchmark regresses by more than this percent (gotest bench --gate); needs -count=4 or more in flags"
     required: false
   bench-save:
     description: "Save the benchmark run as a JSON baseline at this path (gotest bench --save); an explicit empty string saves to bench.baseline from .gotest.yml"
     default: "false"
+  fuzz:
+    description: "Run a budgeted fuzz session after tests (gotest fuzz --for); a new crasher fails the step"
+    default: "false"
+  fuzz-for:
+    description: "Approximate wall-clock budget for the whole fuzz session (gotest fuzz --for); empty uses the CLI's default of one minute"
+    default: ""
+  fuzz-cache:
+    description: "Carry Go's fuzz cache (the inputs a session found interesting) between runs, so each session resumes where the last one stopped; set to false for a from-seeds run"
+    default: "true"
+  events-file:
+    description: "Also save the run's go test -json event stream to this path, for upload-artifact, gotestsum or gotest summary --input; empty (the default) saves nothing. Prefer a path under runner.temp so it stays out of the checkout. Artifacts are not masked like logs: a token a test prints ends up in the file."
+    default: ""
+  audit:
+    description: "After the tests, append gotest audit's comparison with the base commit to the step summary, with the run's stream as evidence and its coverage profile when it made one: false (default) never, auto on pull_request events against the pull request's base, true also on other events against the pushed range's first parent (github.event.before)"
+    default: "false"
+  audit-base-evidence:
+    description: "Optional path to the downloaded event stream of a successful run of the audit base. Use the same build and selection as the head. Missing artifacts leave the source audit available."
+    default: ""
+  audit-fail-on:
+    description: "Finding classes the audit fails the step on (gotest audit --fail-on), comma-separated; empty (the default) reports and never fails"
+    default: ""
+  audit-mutate:
+    description: "Experimental: also judge the mutants of the changed lines (gotest audit --mutate), which reruns the suites that executed each line once per mutant: a duration such as 5m is the time they may take (--mutate-budget), true the CLI's default budget; empty (the default) mutates nothing"
+    default: ""
+  scenarios:
+    description: "After the tests, append gotest scenarios' report to the step summary: each OpenSpec scenario under specs/ or openspec/specs/, bound to the suites by text and judged by the run's stream; false (default) never, true on every event"
+    default: "false"
+  scenarios-fail-on:
+    description: "Scenario statuses the report fails the step on (gotest scenarios --fail-on), comma-separated; empty (the default) reports and never fails"
+    default: ""
+  attest:
+    description: "Experimental: attest the run's result with the in-toto test-result predicate through actions/attest, its subject the tested commit's source; the caller's job must grant id-token: write and attestations: write"
+    default: "false"
   version:
-    description: "gotest version: 'gomod' (default) resolves from go.mod, or a version tag (e.g. v1.0.0, latest) to install globally."
+    description: "gotest version: 'gomod' (default) runs the CLI go.mod declares; or a version tag such as v1.33.0 to install that binary. Pin the version go.mod requires: a binary that drifts from it is refused or runs the wrong runtime."
     default: "gomod"
 
 outputs:
@@ -56,12 +89,27 @@ outputs:
   badge:
     description: "Path of the rendered coverage badge SVG (empty unless badge is enabled and the tests ran)"
     value: ${{ steps.test.outputs.badge }}
+  events-file:
+    description: "Absolute path of the saved event stream (empty unless events-file is set and the file was written)"
+    value: ${{ steps.test.outputs.events-file }}
+  audit-report:
+    description: "Path of the audit's Markdown document (empty when the audit did not run)"
+    value: ${{ steps.audit.outputs.audit-report }}
+  scenarios-report:
+    description: "Path of the scenarios' Markdown document (empty when the report did not run)"
+    value: ${{ steps.scenarios.outputs.scenarios-report }}
+  attestation-url:
+    description: "URL of the run's attestation (empty unless attest is enabled and it was made)"
+    value: ${{ steps.attest.outputs.attestation-url }}
   bench-report:
     description: "Path to the gotest bench --json report file (empty if bench not enabled)"
     value: ${{ steps.bench.outputs.bench-report }}
   bench-breached-keys:
     description: "Comma-joined benchmark keys that breached the gate (empty if none or no gate)"
     value: ${{ steps.bench.outputs.bench-breached-keys }}
+  fuzz-crashers:
+    description: "Comma-joined workspace-relative paths of the corpus files the fuzz session added (empty if none or fuzz not enabled)"
+    value: ${{ steps.fuzz.outputs.fuzz-crashers }}
 
 runs:
   using: "composite"
@@ -69,7 +117,51 @@ runs:
     - name: Install gotest
       if: ${{ inputs.version != 'gomod' }}
       shell: bash
-      run: go install github.com/mvrahden/go-test/cmd/gotest@${{ inputs.version }}
+      env:
+        GOTEST_VERSION: ${{ inputs.version }}
+      run: go install github.com/mvrahden/go-test/cmd/gotest@"$GOTEST_VERSION"
+
+    - name: Resolve the gotest command
+      id: resolve
+      if: ${{ inputs.version == 'gomod' }}
+      shell: bash
+      run: |
+        # The CLI is built once, from the module go.mod selects. Without a
+        # declared tool its dependencies are resolved in a copy of go.mod, so
+        # the checkout's go.sum stays as committed; workspace mode refuses
+        # -modfile and needs neither flag.
+        pkg=github.com/mvrahden/go-test/cmd/gotest
+        notice="::notice title=gotest::go.mod does not declare the gotest tool; declare it with: go get -tool $pkg@<pinned version>"
+        bin="${RUNNER_TEMP}/gotest-bin"
+        exe="$bin/gotest"
+        if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+        mkdir -p "$bin"
+        build() {
+          mkdir -p "$bin"
+          if ! go build "$@" -o "$exe" "$pkg"; then
+            echo "::error title=gotest::could not build $pkg as go.mod selects it; run go mod tidy, or declare the tool with: go get -tool $pkg@<pinned version>"
+            exit 2
+          fi
+          echo "GOTEST_BIN=$exe" >> "$GITHUB_ENV"
+        }
+        # Read from go.mod, of every use module in a workspace: the go tool
+        # listing differs between Go releases.
+        declared=
+        while IFS= read -r gomod; do
+          json=$(go mod edit -json "$gomod" 2>/dev/null) || continue
+          case "$json" in *"\"Path\": \"$pkg\""*) declared=1 ;; esac
+        done < <(go list -m -f '{{.GoMod}}' 2>/dev/null)
+        if [ -n "$declared" ]; then
+          build
+        elif [ -n "$(go env GOWORK)" ]; then
+          go list -m 2>/dev/null | grep -qx github.com/mvrahden/go-test || echo "$notice"
+          build
+        else
+          echo "$notice"
+          cp go.mod "$bin/go.mod"
+          if [ -f go.sum ]; then cp go.sum "$bin/go.sum"; fi
+          build -mod=mod -modfile="$bin/go.mod"
+        fi
 
     - name: Run tests
       id: test
@@ -82,19 +174,85 @@ runs:
         INPUT_FLAGS: ${{ inputs.flags }}
         INPUT_GO_TEST_FLAGS: ${{ inputs.go-test-flags }}
         INPUT_BADGE: ${{ inputs.badge }}
+        INPUT_EVENTS_FILE: ${{ inputs.events-file }}
         INPUT_VERSION: ${{ inputs.version }}
+        INPUT_AUDIT: ${{ inputs.audit }}
+        INPUT_SCENARIOS: ${{ inputs.scenarios }}
+        INPUT_ATTEST: ${{ inputs.attest }}
+        EVENT_NAME: ${{ github.event_name }}
       run: |
         if [ "$INPUT_VERSION" != "gomod" ]; then
           cmd=(gotest)
         else
-          cmd=(go run github.com/mvrahden/go-test/cmd/gotest)
+          cmd=("$GOTEST_BIN")
         fi
+
+        audit="${INPUT_AUDIT:-false}"
+        case "$audit" in auto | true | false) ;; *)
+          echo "::error::audit must be auto, true or false; got ${audit}"; exit 2;;
+        esac
+        want_audit=""
+        if [ "$audit" = "true" ] || { [ "$audit" = "auto" ] && [ "$EVENT_NAME" = "pull_request" ]; }; then
+          want_audit=1
+        fi
+        scenarios="${INPUT_SCENARIOS:-false}"
+        case "$scenarios" in true | false) ;; *)
+          echo "::error::scenarios must be true or false; got ${scenarios}"; exit 2;;
+        esac
 
         args=(summary --github)
 
+        # The help is read whole: grep -q would close the pipe early, and
+        # pipefail turns the CLI's broken pipe into a failed probe.
+        summary_help=""
+        if [ -n "$INPUT_EVENTS_FILE" ] || [ -n "$want_audit" ] || [ "$scenarios" = "true" ] || [ "$INPUT_ATTEST" = "true" ]; then
+          summary_help="$("${cmd[@]}" summary --help 2>/dev/null || true)"
+        fi
+
+        events_file=""
+        if [ -n "$INPUT_EVENTS_FILE" ]; then
+          if [[ "$summary_help" != *--events-file* ]]; then
+            have="$INPUT_VERSION"
+            if [ "$have" = "gomod" ]; then
+              have="$(go list -m -f '{{.Version}}' github.com/mvrahden/go-test 2>/dev/null || true)"
+              echo "::error::events-file needs gotest v1.36.0 or newer; go.mod pins ${have:-an older version}"
+            else
+              echo "::error::events-file needs gotest v1.36.0 or newer; the version input is ${have}"
+            fi
+            exit 2
+          fi
+          events_file="$INPUT_EVENTS_FILE"
+          case "$events_file" in
+            /* | [A-Za-z]:[\\/]*) ;;
+            *) events_file="$PWD/$events_file" ;;
+          esac
+          if command -v cygpath > /dev/null; then
+            events_file="$(cygpath -m "$events_file")"
+          fi
+          rm -f "$events_file"
+          args+=("--events-file=$events_file")
+        fi
+
+        # The audit, the scenarios and the attestation read the run's stream:
+        # one is kept in RUNNER_TEMP when the caller keeps none and the CLI
+        # can write it.
+        stream="$events_file"
+        if [ -z "$stream" ] && { [ -n "$want_audit" ] || [ "$scenarios" = "true" ] || [ "$INPUT_ATTEST" = "true" ]; } &&
+          [[ "$summary_help" == *--events-file* ]]; then
+          stream="${RUNNER_TEMP}/gotest-run-events.json"
+          if command -v cygpath > /dev/null; then
+            stream="$(cygpath -m "$stream")"
+          fi
+          rm -f "$stream"
+          args+=("--events-file=$stream")
+        fi
+
         gtflags=()
         if [ -n "$INPUT_GO_TEST_FLAGS" ]; then
-          read -ra gtflags <<< "$INPUT_GO_TEST_FLAGS"
+          case "$INPUT_GO_TEST_FLAGS" in *\"*|*\'*)
+            echo "::error::go-test-flags must not contain quotes: one entry per word or line"; exit 2;;
+          esac
+          read -r -d '' -a gtflags <<< "$INPUT_GO_TEST_FLAGS" || true
         fi
 
         # A -coverprofile the caller passes through go-test-flags is the
@@ -112,6 +270,10 @@ runs:
         if [ "$INPUT_COVERAGE" = "true" ] || [ "$INPUT_BADGE" = "true" ]; then
           if [ -n "$user_profile" ]; then
             cover_profile="$user_profile"
+          elif [ -n "$want_audit" ]; then
+            cover_profile="${RUNNER_TEMP}/gotest-cover.out"
+            rm -f "$cover_profile"
+            args+=("-coverprofile=$cover_profile")
           else
             cover_profile="$(mktemp -t gotest-cover-XXXXXX.out)"
             temp_profile="$cover_profile"
@@ -131,11 +293,17 @@ runs:
         fi
 
         if [ -n "$INPUT_FLAGS" ]; then
-          read -ra extra <<< "$INPUT_FLAGS"
+          case "$INPUT_FLAGS" in *\"*|*\'*)
+            echo "::error::flags must not contain quotes: one entry per word or line"; exit 2;;
+          esac
+          read -r -d '' -a extra <<< "$INPUT_FLAGS" || true
           args+=("${extra[@]}")
         fi
 
-        read -ra pkgs <<< "$INPUT_PACKAGES"
+        case "$INPUT_PACKAGES" in *\"*|*\'*)
+          echo "::error::packages must not contain quotes: one entry per word or line"; exit 2;;
+        esac
+        read -r -d '' -a pkgs <<< "$INPUT_PACKAGES" || true
         args+=("${pkgs[@]}")
 
         if [ "$INPUT_RACE" = "true" ]; then
@@ -151,8 +319,23 @@ runs:
         fi
 
         set +e
-        "${cmd[@]}" "${args[@]}"
-        exit_code=$?
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          "${cmd[@]}" "${args[@]}"
+          exit_code=$?
+        else
+          # A cancelled job signals this shell alone: pass it on to gotest's process group, as a terminal does.
+          trap 'kill -INT -- -"$pid" 2>/dev/null || kill -INT "$pid" 2>/dev/null' INT
+          trap 'kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null' TERM
+          set -m
+          "${cmd[@]}" "${args[@]}" < /dev/null &
+          pid=$!
+          set +m
+          while :; do
+            wait "$pid"; exit_code=$?
+            kill -0 "$pid" 2>/dev/null || break
+          done
+          trap - INT TERM
+        fi
         set -e
 
         echo "exit-code=$exit_code" >> "$GITHUB_OUTPUT"
@@ -172,7 +355,269 @@ runs:
           echo "badge=$badge_file" >> "$GITHUB_OUTPUT"
         fi
 
+        if [ -n "$events_file" ] && [ -f "$events_file" ]; then
+          echo "events-file=$events_file" >> "$GITHUB_OUTPUT"
+        fi
+
+        if [ -n "$stream" ] && [ -f "$stream" ]; then
+          echo "stream=$stream" >> "$GITHUB_OUTPUT"
+        fi
+        if [ -n "$want_audit" ] && [ -n "$cover_profile" ] && [ -f "$cover_profile" ]; then
+          echo "profile=$cover_profile" >> "$GITHUB_OUTPUT"
+        fi
+
         exit "$exit_code"
+
+    - name: Audit the change
+      id: audit
+      if: ${{ !cancelled() && inputs.audit != 'false' && steps.test.outputs.exit-code != '' }}
+      shell: bash
+      env:
+        INPUT_AUDIT: ${{ inputs.audit }}
+        INPUT_AUDIT_BASE_EVIDENCE: ${{ inputs.audit-base-evidence }}
+        INPUT_AUDIT_FAIL_ON: ${{ inputs.audit-fail-on }}
+        INPUT_AUDIT_MUTATE: ${{ inputs.audit-mutate }}
+        INPUT_PACKAGES: ${{ inputs.packages }}
+        INPUT_VERSION: ${{ inputs.version }}
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE: ${{ github.event.pull_request.base.sha }}
+        PUSH_BEFORE: ${{ github.event.before }}
+        STREAM: ${{ steps.test.outputs.stream }}
+        PROFILE: ${{ steps.test.outputs.profile }}
+      run: |
+        if [ "$INPUT_VERSION" != "gomod" ]; then
+          cmd=(gotest)
+        else
+          cmd=("$GOTEST_BIN")
+        fi
+
+        skip() {
+          echo "gotest audit skipped: $1"
+          printf '\n> gotest audit skipped: %s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        }
+
+        audit="${INPUT_AUDIT:-false}"
+        if [ "$audit" = "false" ] || { [ "$audit" = "auto" ] && [ "$EVENT_NAME" != "pull_request" ]; }; then
+          exit 0
+        fi
+        mutate=()
+        case "$INPUT_AUDIT_MUTATE" in
+          "") ;;
+          true) mutate=(--mutate) ;;
+          *)
+            if ! [[ "$INPUT_AUDIT_MUTATE" =~ ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$ ]]; then
+              echo "::error::audit-mutate must be empty, true or a duration such as 5m; got ${INPUT_AUDIT_MUTATE}"; exit 2
+            fi
+            mutate=(--mutate "--mutate-budget=$INPUT_AUDIT_MUTATE") ;;
+        esac
+        base="${PR_BASE:-$PUSH_BEFORE}"
+        case "$base" in "" | *[!0]*) ;; *) base="" ;; esac
+        if [ -z "$base" ]; then
+          skip "the ${EVENT_NAME:-unknown} event names no base commit"
+        fi
+        # Read whole, as the test step reads summary's help.
+        audit_help="$("${cmd[@]}" audit --help 2>/dev/null || true)"
+        if [[ "$audit_help" != *--evidence* ]]; then
+          skip "the gotest in use has no audit command that reads a run's stream"
+        fi
+
+        # A shallow checkout lacks the base: fetch that one commit.
+        log="${RUNNER_TEMP}/gotest-audit-fetch.log"
+        if ! git cat-file -e "${base}^{commit}" 2>/dev/null &&
+          ! git fetch --no-tags --quiet --depth=1 origin "$base" > "$log" 2>&1; then
+          cat "$log"
+          skip "the base commit ${base} could not be fetched"
+        fi
+
+        report="${RUNNER_TEMP}/gotest-audit.md"
+        rm -f "$report"
+        args=(audit "--base=$base" --format=md "--output=$report")
+        if [ -n "$STREAM" ] && [ -f "$STREAM" ]; then
+          args+=("--evidence=$STREAM")
+        fi
+        if [ -n "$INPUT_AUDIT_BASE_EVIDENCE" ]; then
+          if [[ "$audit_help" != *--base-evidence* ]]; then
+            echo "> Runtime comparison unavailable. The selected CLI cannot read a base stream." >> "$GITHUB_STEP_SUMMARY"
+          elif [ ! -f "$INPUT_AUDIT_BASE_EVIDENCE" ] || [ ! -s "$INPUT_AUDIT_BASE_EVIDENCE" ]; then
+            echo "> Runtime comparison unavailable. The base artifact is missing or empty." >> "$GITHUB_STEP_SUMMARY"
+          else
+            args+=("--base-evidence=$INPUT_AUDIT_BASE_EVIDENCE")
+          fi
+        fi
+        if [ -n "$PROFILE" ] && [ -f "$PROFILE" ]; then
+          args+=("--coverage=$PROFILE")
+        fi
+        if [ -n "$INPUT_AUDIT_FAIL_ON" ]; then
+          args+=("--fail-on=$INPUT_AUDIT_FAIL_ON")
+        fi
+        if [ "${#mutate[@]}" -gt 0 ]; then
+          if [[ "$audit_help" == *--mutate-budget* ]]; then
+            args+=("${mutate[@]}")
+          else
+            echo "::warning title=gotest audit::the gotest in use has no audit --mutate; the audit mutates nothing"
+          fi
+        fi
+        case "$INPUT_PACKAGES" in *\"*|*\'*)
+          echo "::error::packages must not contain quotes: one entry per word or line"; exit 2;;
+        esac
+        read -r -d '' -a pkgs <<< "$INPUT_PACKAGES" || true
+        args+=("${pkgs[@]}")
+
+        set +e
+        "${cmd[@]}" "${args[@]}"
+        code=$?
+        set -e
+        if [ -s "$report" ]; then
+          { echo; cat "$report"; } >> "$GITHUB_STEP_SUMMARY"
+          echo "audit-report=$report" >> "$GITHUB_OUTPUT"
+        fi
+
+        # Only a policy the caller set fails the step.
+        if [ "$code" -ne 0 ] && [ -n "$INPUT_AUDIT_FAIL_ON" ]; then
+          exit "$code"
+        fi
+        if [ "$code" -ne 0 ]; then
+          echo "::warning title=gotest audit::gotest audit exited ${code}; its report says why"
+        fi
+        exit 0
+
+    - name: Report the scenarios
+      id: scenarios
+      if: ${{ !cancelled() && inputs.scenarios == 'true' && steps.test.outputs.exit-code != '' }}
+      shell: bash
+      env:
+        INPUT_SCENARIOS_FAIL_ON: ${{ inputs.scenarios-fail-on }}
+        INPUT_PACKAGES: ${{ inputs.packages }}
+        INPUT_VERSION: ${{ inputs.version }}
+        STREAM: ${{ steps.test.outputs.stream }}
+      run: |
+        if [ "$INPUT_VERSION" != "gomod" ]; then
+          cmd=(gotest)
+        else
+          cmd=("$GOTEST_BIN")
+        fi
+
+        skip() {
+          echo "gotest scenarios skipped: $1"
+          printf '\n> gotest scenarios skipped: %s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        }
+
+        # Read whole, as the test step reads summary's help. A gotest without
+        # the command prints its general help, which names no --input.
+        scenarios_help="$("${cmd[@]}" scenarios --help 2>/dev/null || true)"
+        if [[ "$scenarios_help" != *--input=* ]]; then
+          skip "the gotest in use has no scenarios command"
+        fi
+        if [ -z "$STREAM" ] || [ ! -f "$STREAM" ]; then
+          skip "the run saved no event stream"
+        fi
+
+        report="${RUNNER_TEMP}/gotest-scenarios.md"
+        log="${RUNNER_TEMP}/gotest-scenarios.log"
+        rm -f "$report"
+        args=(scenarios "--input=$STREAM" --format=md "--output=$report")
+        if [ -n "$INPUT_SCENARIOS_FAIL_ON" ]; then
+          args+=("--fail-on=$INPUT_SCENARIOS_FAIL_ON")
+        fi
+        case "$INPUT_PACKAGES" in *\"*|*\'*)
+          echo "::error::packages must not contain quotes: one entry per word or line"; exit 2;;
+        esac
+        read -r -d '' -a pkgs <<< "$INPUT_PACKAGES" || true
+        args+=("${pkgs[@]}")
+
+        set +e
+        "${cmd[@]}" "${args[@]}" 2> "$log"
+        code=$?
+        set -e
+        cat "$log" >&2
+        # A module without spec files has nothing to report: the CLI's own
+        # sentence says where it looked.
+        if [ "$code" -eq 2 ] && grep -q "no spec\.md" "$log"; then
+          skip "$(grep -m1 "no spec\.md" "$log" | sed 's/^FAIL: //')"
+        fi
+        if [ -s "$report" ]; then
+          { echo; cat "$report"; } >> "$GITHUB_STEP_SUMMARY"
+          echo "scenarios-report=$report" >> "$GITHUB_OUTPUT"
+        fi
+
+        # Only a policy the caller set fails the step.
+        if [ "$code" -ne 0 ] && [ -n "$INPUT_SCENARIOS_FAIL_ON" ]; then
+          exit "$code"
+        fi
+        if [ "$code" -eq 1 ]; then
+          echo "::warning title=gotest scenarios::a scenario is failing or ambiguous; the report says which"
+        elif [ "$code" -ne 0 ]; then
+          reason="$(grep -m1 '^FAIL: ' "$log" | sed 's/^FAIL: //' || true)"
+          echo "::warning title=gotest scenarios::gotest scenarios exited ${code}: ${reason:-its output above says why}"
+        fi
+        exit 0
+
+    - name: Write the test-result predicate
+      id: predicate
+      if: ${{ !cancelled() && inputs.attest == 'true' && steps.test.outputs.exit-code != '' }}
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        STREAM: ${{ steps.test.outputs.stream }}
+      run: |
+        if [ "$INPUT_VERSION" != "gomod" ]; then
+          cmd=(gotest)
+        else
+          cmd=("$GOTEST_BIN")
+        fi
+
+        skip() {
+          echo "::warning title=gotest attest::attestation skipped: $1"
+          printf '\n> gotest attestation skipped: %s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        }
+
+        if [ -z "$STREAM" ] || [ ! -f "$STREAM" ]; then
+          skip "the run saved no event stream"
+        fi
+        predicate="${RUNNER_TEMP}/gotest-test-result.json"
+        if ! "${cmd[@]}" summary "--input=$STREAM" --format=intoto-test-result "--output=$predicate"; then
+          skip "the gotest in use cannot write the test-result predicate"
+        fi
+
+        # The subject is the tested commit's source: actions/attest takes
+        # SHA-2 digests only, so it is the sha256 of git archive's tar of
+        # the commit, which a verifier recomputes from the commit.
+        if ! commit=$(git rev-parse --verify HEAD 2>/dev/null); then
+          skip "the workspace is not a git checkout"
+        fi
+        if command -v sha256sum > /dev/null; then
+          sum=(sha256sum)
+        else
+          sum=(shasum -a 256)
+        fi
+        digest=$(git archive --format=tar "$commit" | "${sum[@]}" | cut -d' ' -f1)
+        {
+          echo "path=$predicate"
+          echo "subject-name=git+${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}@${commit}"
+          echo "subject-digest=sha256:$digest"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Attest the run
+      id: attest
+      if: ${{ !cancelled() && steps.predicate.outputs.path != '' }}
+      continue-on-error: true
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+      with:
+        subject-name: ${{ steps.predicate.outputs.subject-name }}
+        subject-digest: ${{ steps.predicate.outputs.subject-digest }}
+        predicate-type: https://in-toto.io/attestation/test-result/v0.1
+        predicate-path: ${{ steps.predicate.outputs.path }}
+
+    - name: Report a failed attestation
+      if: ${{ !cancelled() && steps.attest.outcome == 'failure' }}
+      shell: bash
+      run: |
+        msg="the run was not attested: does the job grant id-token: write and attestations: write? A pull request from a fork gets neither."
+        echo "::warning title=gotest attest::$msg"
+        printf '\n> gotest attestation failed: %s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
 
     # The badge follows the default branch only: a pull request or feature
     # branch must never rewrite it. Exit code 2 means the suites did not run
@@ -206,7 +651,7 @@ runs:
         for attempt in 1 2 3; do
           rm -rf "$work"
           mkdir -p "$work"
-          cd "$work"
+          cd "$work" || exit 1
           git init -q
           git remote add origin "$remote"
           git config user.name "github-actions[bot]"
@@ -260,7 +705,7 @@ runs:
         if [ "$INPUT_VERSION" != "gomod" ]; then
           cmd=(gotest)
         else
-          cmd=(go run github.com/mvrahden/go-test/cmd/gotest)
+          cmd=("$GOTEST_BIN")
         fi
 
         # gotest bench writes its own markdown to $GITHUB_STEP_SUMMARY
@@ -287,16 +732,36 @@ runs:
         fi
 
         if [ -n "$INPUT_FLAGS" ]; then
-          read -ra extra <<< "$INPUT_FLAGS"
+          case "$INPUT_FLAGS" in *\"*|*\'*)
+            echo "::error::flags must not contain quotes: one entry per word or line"; exit 2;;
+          esac
+          read -r -d '' -a extra <<< "$INPUT_FLAGS" || true
           args+=("${extra[@]}")
         fi
 
-        read -ra pkgs <<< "$INPUT_PACKAGES"
+        case "$INPUT_PACKAGES" in *\"*|*\'*)
+          echo "::error::packages must not contain quotes: one entry per word or line"; exit 2;;
+        esac
+        read -r -d '' -a pkgs <<< "$INPUT_PACKAGES" || true
         args+=("${pkgs[@]}")
 
         set +e
-        "${cmd[@]}" "${args[@]}" > "$report"
-        exit_code=$?
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          "${cmd[@]}" "${args[@]}" > "$report"
+          exit_code=$?
+        else
+          trap 'kill -INT -- -"$pid" 2>/dev/null || kill -INT "$pid" 2>/dev/null' INT
+          trap 'kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null' TERM
+          set -m
+          "${cmd[@]}" "${args[@]}" > "$report" < /dev/null &
+          pid=$!
+          set +m
+          while :; do
+            wait "$pid"; exit_code=$?
+            kill -0 "$pid" 2>/dev/null || break
+          done
+          trap - INT TERM
+        fi
         set -e
 
         echo "bench-report=$report" >> "$GITHUB_OUTPUT"
@@ -310,3 +775,89 @@ runs:
         echo "bench-breached-keys=$breached" >> "$GITHUB_OUTPUT"
 
         exit "$exit_code"
+
+    # Go keeps the inputs a session found interesting in its build cache.
+    # setup-go's cache is keyed on go.sum and never re-saved on a hit, so a
+    # corpus would only survive a dependency bump; this pair restores the
+    # latest corpus of the branch or its base and saves this run's under a
+    # key of its own, so a short budget compounds across runs.
+    - name: Locate the Go fuzz cache
+      id: fuzz-cache-dir
+      if: ${{ inputs.fuzz == 'true' && inputs.fuzz-cache == 'true' }}
+      shell: bash
+      run: echo "dir=$(go env GOCACHE)/fuzz" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the fuzz cache
+      if: ${{ inputs.fuzz == 'true' && inputs.fuzz-cache == 'true' }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ steps.fuzz-cache-dir.outputs.dir }}
+        key: gotest-fuzz-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: gotest-fuzz-${{ runner.os }}-
+
+    - name: Run fuzz session
+      id: fuzz
+      if: ${{ inputs.fuzz == 'true' }}
+      shell: bash
+      env:
+        INPUT_PACKAGES: ${{ inputs.packages }}
+        INPUT_FUZZ_FOR: ${{ inputs.fuzz-for }}
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        if [ "$INPUT_VERSION" != "gomod" ]; then
+          cmd=(gotest)
+        else
+          cmd=("$GOTEST_BIN")
+        fi
+
+        # gotest fuzz writes its own session table to $GITHUB_STEP_SUMMARY.
+        # The session exits 1 on a finding and 0 when the budget ran out
+        # with nothing found; the crasher files it names stay in the
+        # checkout for a later upload-artifact step or `gotest fuzz promote`.
+        log="$(mktemp -t gotest-fuzz-XXXXXX.log)"
+        case "$INPUT_PACKAGES" in *\"*|*\'*)
+          echo "::error::packages must not contain quotes: one entry per word or line"; exit 2;;
+        esac
+        pkgs=()
+        read -r -d '' -a pkgs <<< "$INPUT_PACKAGES" || true
+
+        set +e
+        args=(fuzz)
+        if [ -n "$INPUT_FUZZ_FOR" ]; then
+          args+=("--for=$INPUT_FUZZ_FOR")
+        fi
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          "${cmd[@]}" "${args[@]}" "${pkgs[@]}" 2>&1 | tee "$log"
+          exit_code=${PIPESTATUS[0]}
+        else
+          fifo="$log.fifo"
+          mkfifo "$fifo"
+          tee "$log" < "$fifo" &
+          tee_pid=$!
+          trap 'kill -INT -- -"$pid" 2>/dev/null || kill -INT "$pid" 2>/dev/null' INT
+          trap 'kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null' TERM
+          set -m
+          "${cmd[@]}" "${args[@]}" "${pkgs[@]}" > "$fifo" 2>&1 < /dev/null &
+          pid=$!
+          set +m
+          while :; do
+            wait "$pid"; exit_code=$?
+            kill -0 "$pid" 2>/dev/null || break
+          done
+          trap - INT TERM
+          wait "$tee_pid"
+          rm -f "$fifo"
+        fi
+        set -e
+
+        crashers=$(sed -n 's/^\[[^]]*\] new crasher: //p' "$log" | python3 -c 'import os, sys; print(",".join(os.path.relpath(p.strip()) for p in sys.stdin if p.strip()), end="")')
+        echo "fuzz-crashers=$crashers" >> "$GITHUB_OUTPUT"
+
+        exit "$exit_code"
+
+    - name: Save the fuzz cache
+      if: ${{ always() && inputs.fuzz == 'true' && inputs.fuzz-cache == 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ steps.fuzz-cache-dir.outputs.dir }}
+        key: gotest-fuzz-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}

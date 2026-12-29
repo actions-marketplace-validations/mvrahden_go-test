@@ -1,20 +1,22 @@
 ---
 title: "Migrating from `testify/suite` to gotest"
 date: 2026-07-10
-description: "A practical guide to migrating Go test suites from testify/suite to gotest: before-and-after examples, automated migration, and what needs manual review."
+description: "Preview the changes to a testify suite, review the cases that need your judgment and migrate one package at a time."
+desk: "Guides"
+topic: "Tools and migration"
+floor: 1
+short: "What the tool rewrites and what you check by hand."
 tags: ["Migration"]
 keywords: ["migrate from testify", "testify suite alternative", "testify to gotest", "gotest migrate", "go test suite migration"]
-cta_text: "Run gotest migrate on your first testify suite today."
-cta_command: "gotest migrate ./..."
 howto:
   name: "Migrate a testify/suite codebase to gotest"
   steps:
     - name: "Start from a clean tree"
-      text: "Commit or stash first — the tool rewrites files in place, so git diff is your preview and git checkout your undo."
+      text: "Start with a clean branch and preview the changes with go tool gotest migrate --dry-run ./pkg/user."
     - name: "Migrate one package"
       text: "Run gotest migrate ./pkg/user on a package with a few well-understood suites and verify the tests still pass."
     - name: "Resolve manual-review TODOs"
-      text: "Search for the // TODO(gotest-migrate) comments the tool leaves for direct suite assertion calls like s.Equal, unmapped assertions, and BeforeTest/AfterTest/SetupSubTest/TearDownSubTest hooks."
+      text: "Search for the // TODO(gotest-migrate) comments the tool leaves: on every line that does not compile after the migration, on unmapped assertions, on helpers without t, and on BeforeTest/AfterTest/SetupSubTest/TearDownSubTest hooks."
     - name: "Run testify and gotest side by side"
       text: "Leave unmigrated packages on testify; they keep running under go test while migrated suites run under gotest, without conflict."
     - name: "Track progress with the linter"
@@ -24,18 +26,19 @@ howto:
 aliases: ["/blog/testify-migration-guide.html"]
 ---
 
-`gotest migrate ./...` rewrites most of a testify/suite codebase automatically: struct renames, lifecycle hooks, assertion calls, imports, and the `suite.Run` boilerplate. The catch is a handful of patterns it can't convert safely and leaves for manual review. This guide shows what the tool converts, what it leaves for you, and how to migrate package by package without breaking the rest of the codebase.
+On a clean branch, preview the changes to your testify suites:
 
-`testify/suite` is the most widely used Go test suite framework, and for good reason. It gives you struct-based test grouping and lifecycle hooks on top of the standard library. Many teams have hundreds of suites built on it. This guide is for teams that have decided to try gotest alongside or in place of those suites.
+```sh
+go tool gotest migrate --dry-run ./...
+```
 
-> This is not a case for why you should migrate. If you're still evaluating, [Why Go's testing Package Needs a Suite Layer]({{< ref "/blog/why-gotest" >}}) and [Code Generation vs Reflection in Go Test Frameworks]({{< ref "/blog/code-generation-not-reflection" >}}) cover the design differences. This post assumes you've already decided to give it a try. If you're starting fresh rather than migrating, [Your First Go Test Suite in 10 Minutes]({{< ref "/blog/zero-to-suite" >}}) is the better entry point.
+Look at the proposed edits to suite names, hooks and assertions. Where the tool needs your judgment, it leaves a `TODO(gotest-migrate)` comment. [Compare the costs](../../compare/) before choosing a package to migrate.
 
 ## What won't migrate automatically
 
-`gotest migrate` handles the mechanical bulk of the transformation. Four patterns are flagged with `// TODO(gotest-migrate)` comments — or left to the compiler — instead of being silently rewritten:
+`gotest migrate` handles the mechanical bulk of the transformation, then type-checks the result for real: every line that does not compile gets a `// TODO(gotest-migrate)` comment saying why, so exit 0 means the migrated code compiles. A few patterns are flagged instead of being silently rewritten:
 
-- **Assertions called directly on the suite.** `s.Equal(a, b)`, `s.Contains(...)` — calls through the embedded `suite.Suite` — are left in place with a TODO naming the `gotest.*` replacement.
-- **Custom suite helpers.** Methods that aren't lifecycle hooks or test methods keep their shape; the tool doesn't add a `t *gotest.T` parameter to them, so rewritten assertions inside them need you to thread `t` through.
+- **Custom suite helpers.** Methods that aren't lifecycle hooks or test methods keep their shape; the tool doesn't add a `t *gotest.T` parameter to them, so their assertions and `s.T()` calls stay as written, each with a TODO, until you thread `t` through.
 - **`BeforeTest` / `AfterTest` / `SetupSubTest` / `TearDownSubTest`.** testify's per-test-name and subtest-level hooks have no direct gotest equivalent.
 - **Testify assertions outside suite methods.** `assert.*`/`require.*` calls in standalone functions aren't converted.
 
@@ -182,44 +185,49 @@ Once a suite is migrated, several things change beyond the syntax:
 - **BDD structure.** Test methods can use `t.When()` and `t.It()` to create labeled subtests. Combined with `gotest spec`, your test hierarchy renders as a behavioral specification. [More on BDD-style tests.]({{< ref "/blog/readable-tests-with-bdd" >}})
 - **Process isolation.** Each suite runs as a separate OS process. A panicking test in one suite cannot crash another. Suite-level parallelism is safe by default.
 - **Fixtures.** gotest's fixture system supports dependency DAGs, cross-package sharing via serialization, and automatic lifecycle management. [More on fixtures]({{< ref "/blog/test-fixtures-in-go" >}}), and [Advanced Go Test Fixtures]({{< ref "/blog/advanced-fixture-patterns" >}}) for the DAG and sharing patterns.
-- **No runtime dependency.** The `gotest` package has zero transitive dependencies beyond the standard library. The code generator runs at build time. What executes at test time is standard `go test`.
+- **Runtime dependencies.** The generated code calls gotest’s runtime, which uses only the standard library and gotest itself. The gotest runner starts a process per suite.
 
 ## Running the migration tool
 
-`gotest migrate` automates the mechanical parts of this transformation. Point it at your packages and it rewrites the source files in place:
+Start from a clean branch and [add the tool]({{< ref "/start" >}}) first. Pick a package and record its current result.
 
 ```sh
-# migrate all packages
-$ gotest migrate ./...
-
-# migrate a specific package
-$ gotest migrate ./pkg/user
+go test ./pkg/user
+go tool gotest migrate --dry-run ./pkg/user
 ```
 
-There is no dry-run mode — the tool writes rewritten files directly. Run it on a clean git tree and use `git diff` to review every change (and `git checkout` to back out).
+Read the proposed diff. Check hook order, assertions and helper calls. To apply the conversion, run `go tool gotest migrate ./pkg/user`. Inspect `git diff`, resolve every marker and run both `go test ./pkg/user` and `go tool gotest ./pkg/user`.
 
-The tool performs an AST-level transformation, not a text find-and-replace. It parses your Go source files, identifies testify/suite patterns, and rewrites them while preserving comments, formatting, and non-suite code in the same file.
+The tool performs an AST-level transformation, not a text find-and-replace. It type-checks your test packages, identifies testify/suite patterns, and rewrites them while preserving comments, formatting, and non-suite code in the same file. A package is migrated as a whole: hooks, test methods and helpers are converted in whichever test file declares them, not only in the file that declares the suite struct. Test files behind a `//go:build` tag are checked in a build with that tag; a file only another OS builds is refused, so run the tool on each platform whose test files differ.
+
+Then it type-checks the migrated packages again, from the rewritten sources, before writing a byte. Every error gets a `// TODO(gotest-migrate): does not compile: …` comment on its line, and the run exits 1 while any marker is left. Exit 0 means every migrated package compiles and every hook and test testify ran is one gotest calls. A package that doesn't compile before the migration is left alone and reported, with exit 2.
 
 ### What the tool handles
 
 The migration tool covers the common cases that make up the bulk of a typical migration:
 
-1. **Renames the suite struct** to follow the `*TestSuite` convention.
-1. **Renames lifecycle hooks:** `SetupSuite` to `BeforeAll`, `TearDownSuite` to `AfterAll`, `SetupTest` to `BeforeEach`, `TearDownTest` to `AfterEach`.
-1. **Transforms assertion calls:** `s.Require().Equal(a, b)` and `s.Assert().Equal(a, b)` become `gotest.Equal(t, a, b)`, as do `require.Equal(s.T(), a, b)`-style calls inside suite methods. Direct `s.Equal(a, b)` calls are annotated with a TODO instead (see below).
-1. **Removes the `suite.Suite` embed** from the struct.
-1. **Removes the `suite.Run` boilerplate** function.
-1. **Updates imports:** removes `testify/suite`, adds `gotest`.
+1. **Renames the suite struct** to follow the `*TestSuite` convention, exported, since gotest runs only exported suites, along with every reference to it: in any test file of the package and from its external `_test` package. A field or variable that merely shares the name is left alone.
+1. **Renames lifecycle hooks:** `SetupSuite` to `BeforeAll`, `TearDownSuite` to `AfterAll`, `SetupTest` to `BeforeEach`, `TearDownTest` to `AfterEach`, along with direct calls to them: `s.SetupTest()` becomes `s.BeforeEach(t)`.
+1. **Transforms assertion calls:** `s.Require().Equal(a, b)`, `s.Assert().Equal(a, b)` and the suite's own `s.Equal(a, b)` become `gotest.Equal(t, a, b)`, as do `require.Equal(s.T(), a, b)`-style calls inside suite methods and the formatted variants (`s.Equalf(a, b, "id %d", id)` → `gotest.Equal(t, a, b, "id %d", id)`). Where gotest's assertion is stricter, the argument's type decides: `s.Zero(slice)` becomes `gotest.Nil`, `s.Zero(structWithSlices)` becomes `gotest.Equal(t, T{}, v)`, `s.Empty(array)` becomes `gotest.Zero`, so each check keeps testify's verdict.
+1. **Turns `s.Run` subtests into `t.It`,** whose own `t` the assertions inside use.
+1. **Removes the `suite.Suite` embed** from the struct, and `var _ suite.SetupAllSuite = (*S)(nil)`-style interface checks the suite no longer satisfies.
+1. **Removes the `suite.Run` boilerplate** function, in whichever file it lives. A runner that does more than call `suite.Run` (an environment check, say) is kept, with a TODO on its `suite.Run`. When the runner sat behind a `//go:build` tag, the tag moves to the suite's file, so the suite still runs only in that build.
+1. **Updates imports:** adds `gotest` in its own import group and removes the testify and `testing` imports nothing in the file uses any more.
 
 ### What needs manual review
 
-The tool handles the 90% case. For the remaining edge cases, it leaves `// TODO(gotest-migrate)` comments so you can find and address them:
+The tool handles the 90% case. Its closing summary says what it did not keep: the soft assertions that now stop the test, the stdlib tests left in the migrated files (gotest does not run them), each go test id that changed, and each base test it removed because testify never ran it ([The closing summary](https://github.com/mvrahden/go-test/blob/main/specs/migrate/spec.md#requirement-the-closing-summary)). For the remaining edge cases, it leaves `// TODO(gotest-migrate)` comments so you can find and address them:
 
-- **Assertions called directly on the suite.** `s.Equal(...)`, `s.Contains(...)` — testify's assert-flavored calls through the embedded `suite.Suite` — are left as written, each with a TODO naming the `gotest.*` replacement. Since the embedding is removed, they won't compile until you convert them.
-- **Custom helper methods on the suite.** Methods that aren't lifecycle hooks or test methods don't get a `t *gotest.T` parameter added. Assertion calls inside them are still rewritten to `gotest.*(t, ...)`, so you need to thread a `t` parameter through yourself. The same applies to `s.T()` handoffs, which the tool rewrites to `t.T()` everywhere.
-- **Testify assertions outside suite methods.** `assert.*` or `require.*` calls in standalone functions aren't converted — but the testify imports in a migrated file are removed, so the compiler will point you at every remaining call. Replace them with the equivalent `gotest.*` functions. (Inside suite methods, `assert.Equal(s.T(), ...)`-style calls are converted automatically.)
+- **Lines that no longer compile.** Anything the rewrite leaves broken — a test method taken as a method value, the suite passed to a helper that takes a `suite.TestingSuite` — carries a TODO quoting the compiler.
+- **Assertions gotest would judge differently.** `s.NotNil(id)` on an array always passed in testify and would always fail in gotest, so it's marked rather than mapped. The same holds wherever a mechanical translation would pass or fail where testify did not, or change what runs when; the marker names the reason and the gotest way ([Kept verdicts](https://github.com/mvrahden/go-test/blob/main/specs/migrate/spec.md#requirement-kept-verdicts)).
+- **Hooks and tests from an embedded helper struct.** gotest calls only the methods a suite declares itself, so a `SetupTest` or `TestX` promoted from an embedded mixin is marked on the embedded field.
+- **Custom helper methods on the suite.** Methods that aren't lifecycle hooks or test methods don't get a `t *gotest.T` parameter added, so there is no `t` to rewrite against: their assertion calls and `s.T()` handoffs are left as written, each with a TODO. Thread a `t` parameter through and convert them. A helper that already takes `t *testing.T` has its assertions rewritten against that `t`; its `s.T()` calls get a TODO to use `t` directly. Only lifecycle and test methods, which gain `t *gotest.T`, have `s.T()` rewritten to `t.T()`.
+- **Testify assertions outside suite methods.** `assert.*` or `require.*` calls in standalone functions aren't converted, and the testify import they need stays, so the file still compiles. Replace them with the equivalent `gotest.*` functions when you get to them; `gotest lint` flags the remaining testify imports. (Inside suite methods, `assert.Equal(s.T(), ...)`-style calls are converted automatically.)
 - **`BeforeTest` / `AfterTest`.** testify has additional per-test hooks that receive the suite and test names as parameters: `BeforeTest(suiteName, testName string)` and `AfterTest(suiteName, testName string)`. These have no direct gotest equivalent and need manual conversion.
 - **`SetupSubTest` / `TearDownSubTest`.** testify/suite has subtest-level hooks that gotest doesn't map to directly. These are flagged for manual review.
+- **Helpers named like gotest's own methods.** A suite method testify never ran but gotest would treat specially (`SuiteGuard`, `BeforeEach`, `BenchmarkInput`, `FuzzSeed`, ...) is marked to be renamed.
+- **Generated test files.** A file headed `// Code generated ... DO NOT EDIT.` is skipped and named on stderr; a suite it uses is left for you, to regenerate the file after.
+- **Suites embedded in other structs.** A suite built on a base suite of the same test files migrates with it, the base becoming a helper the child calls; one whose base lives in a helper package (`testutil.BaseSuite`) stops the run with exit 2, and an embedding migrate cannot carry over is left under a TODO ([Base suites](https://github.com/mvrahden/go-test/blob/main/specs/migrate/spec.md#requirement-base-suites)).
 
 ## Assertions: the biggest diff
 
@@ -240,7 +248,7 @@ The good news: it's a mechanical transformation. The assertion names are almost 
 
 `Nil` and `NotNil` deserve a note: gotest's versions are type-guarded. They accept only nilable types — pointers, interfaces, slices, maps, channels, functions — and fail with a guard error on anything else, pointing you to `Zero`/`NotZero` for comparable value types. testify's `Nil` accepts any value and reports a plain assertion failure. If your code calls `s.Nil` on non-nilable values, switch those call sites to `gotest.Zero`.
 
-One difference worth noting: testify distinguishes between `s.Assert()` (continues on failure) and `s.Require()` (stops on failure). Calling assertions directly on the suite (`s.Equal(...)`, `s.Contains(...)`) also continues on failure, because the suite embeds `*assert.Assertions`. Only `s.Require().Equal(...)` stops. All gotest assertions stop on failure, like `Require`. This is a deliberate choice: a test that continues after a failed precondition typically produces confusing follow-on errors. If you need soft assertions, you can use `t.Errorf` directly.
+One difference worth noting: testify distinguishes between `s.Assert()` (continues on failure) and `s.Require()` (stops on failure). Calling assertions directly on the suite (`s.Equal(...)`, `s.Contains(...)`) also continues on failure, because the suite embeds `*assert.Assertions`. Only `s.Require().Equal(...)` stops. All gotest assertions stop on failure, like `Require`. This is a deliberate choice: a test that continues after a failed precondition typically produces confusing follow-on errors. If you need soft assertions, you can use `t.Errorf` directly. The migration's closing summary counts the soft assertions that became hard stops, so you know how many tests now end earlier than they did.
 
 Another difference: gotest assertions are generic. `gotest.Equal[V any](t, expected, actual V)` catches type mismatches at compile time. In testify, `s.Equal(42, "42")` compiles and fails at runtime. In gotest, `gotest.Equal(t, 42, "42")` is a compile error.
 
@@ -249,7 +257,7 @@ Another difference: gotest assertions are generic. `gotest.Equal[V any](t, expec
 You don't have to migrate everything at once. gotest suites and `func Test*` functions coexist in the same package. A practical approach for larger codebases:
 
 1. **Start with one package.** Pick a package with a few well-understood suites. Run `gotest migrate ./pkg/user` and verify the tests pass.
-1. **Run both side by side.** Unmigrated packages keep using testify under `go test`. Migrated suites run under `gotest` — the two runners partition the work and ignore each other's tests, so a complete run is both commands: `go test ./...` for the stdlib/testify half, `gotest ./...` for the suites.
+1. **Run both side by side.** Unmigrated packages keep using testify under `go test`. Migrated suites run through the harness `gotest` generates — the two runners partition the work and ignore each other's tests, so a complete run is both commands: `go test ./...` for the stdlib/testify half, `gotest ./...` for the suites.
 1. **Migrate package by package.** There's no deadline. Each package is independent. A half-migrated codebase works fine.
 1. **Remove testify when ready.** Once the last suite is migrated, drop the `testify` dependency from `go.mod`.
 
@@ -271,4 +279,4 @@ Yes. All lifecycle hooks and test methods accept either `*gotest.T` or `*testing
 
 ### What if I have hundreds of suites?
 
-`gotest migrate ./...` processes all packages in one pass. Review the `// TODO(gotest-migrate)` comments it leaves, fix the edge cases, and run your tests. For large codebases, doing this package by package is safer, but the tool handles batch migration too.
+`gotest migrate ./...` processes all packages in one pass. Review the `// TODO(gotest-migrate)` comments it leaves, fix the edge cases, and run your tests; the run exits 0 once nothing is left and the result compiles. For large codebases, doing this package by package is safer, but the tool handles batch migration too.

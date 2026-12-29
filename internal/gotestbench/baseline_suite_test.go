@@ -2,6 +2,7 @@ package gotestbench_test
 
 import (
 	"bytes"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,7 +17,9 @@ import (
 type BaselineTestSuite struct{}
 
 func (s *BaselineTestSuite) SuiteConfig() gotest.SuiteConfig {
-	return gotest.SuiteConfig{Parallel: true}
+	cfg := gotest.DefaultSuiteConfig()
+	cfg.Parallel = true
+	return cfg
 }
 
 // buildTree parses a go test -json stream (one JSON object per line) into a
@@ -27,7 +30,92 @@ func buildTree(it *gotest.T, ndjson string) []*gotestspec.Package {
 	return gotestspec.BuildTree(events)
 }
 
+// cpuStream is a bench stream of the sub-benchmarks plain and size-1024 run
+// twice at each processor count in cpus, in go test's order: the first
+// line of each leaf is tagged, the rest are package output.
+func cpuStream(cpus ...int) string {
+	var b strings.Builder
+	b.WriteString(`{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite"}` + "\n")
+	b.WriteString(`{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkCopy"}` + "\n")
+	for _, leaf := range []string{"plain", "size-1024"} {
+		test := "BenchmarkFooTestSuite/BenchmarkCopy/" + leaf
+		fmt.Fprintf(&b, `{"Action":"run","Package":"example.com/pkg","Test":%q}`+"\n", test)
+		first := true
+		for _, cpu := range cpus {
+			name := test
+			if cpu > 1 {
+				name = fmt.Sprintf("%s-%d", test, cpu)
+			}
+			for range 2 {
+				line := name + "   \t 100 \t 10.0 ns/op\n"
+				if first {
+					fmt.Fprintf(&b, `{"Action":"output","Package":"example.com/pkg","Test":%q,"Output":%q}`+"\n", test, line)
+					first = false
+				} else {
+					fmt.Fprintf(&b, `{"Action":"output","Package":"example.com/pkg","Output":%q}`+"\n", line)
+				}
+			}
+		}
+	}
+	b.WriteString(`{"Action":"pass","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite","Elapsed":0.01}` + "\n")
+	return b.String()
+}
+
+func (s *BaselineTestSuite) TestProcessorCounts(t *gotest.T) {
+	for it, r := range gotest.Each(t, []struct {
+		Desc       string
+		cpus       []int
+		procs      []int // each sample's, in order
+		gomaxprocs int
+	}{
+		{Desc: "-cpu=1", cpus: []int{1}, procs: []int{0, 0}},
+		{Desc: "-cpu=8", cpus: []int{8}, procs: []int{0, 0}, gomaxprocs: 8},
+		{Desc: "-cpu=1,8", cpus: []int{1, 8}, procs: []int{1, 1, 8, 8}},
+		{Desc: "-cpu=8,1", cpus: []int{8, 1}, procs: []int{8, 8, 1, 1}, gomaxprocs: 8},
+	}) {
+		b := gotestbench.FromPackages(buildTree(it, cpuStream(r.cpus...)))
+		gotest.Len(it, b.Results, 2)
+		gotest.Equal(it, r.gomaxprocs, b.GOMAXPROCS)
+		for i, name := range []string{"BenchmarkCopy/plain", "BenchmarkCopy/size-1024"} {
+			gotest.Equal(it, name, b.Results[i].Name)
+			var procs []int
+			for _, sample := range b.Results[i].Samples {
+				procs = append(procs, sample.Procs)
+			}
+			gotest.Equal(it, r.procs, procs, "%s", name)
+		}
+	}
+}
+
 func (s *BaselineTestSuite) TestFromPackages(t *gotest.T) {
+	it0 := t
+	t.When("a sub-benchmark's name ends in a number", func(w *gotest.T) {
+		stream := func(suffix string) string {
+			return `
+{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite"}
+{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkCopy"}
+{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkCopy/size-1024"}
+{"Action":"output","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkCopy/size-1024","Output":"BenchmarkFooTestSuite/BenchmarkCopy/size-1024` + suffix + `   \t 100 \t 10.0 ns/op\n"}
+{"Action":"output","Package":"example.com/pkg","Output":"BenchmarkFooTestSuite/BenchmarkCopy/size-1024` + suffix + `   \t 200 \t 12.0 ns/op\n"}
+{"Action":"pass","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite","Elapsed":0.01}
+`
+		}
+		w.It("keeps the name and every repetition when no line carries a suffix", func(it *gotest.T) {
+			b := gotestbench.FromPackages(buildTree(it, stream("")))
+			gotest.Len(it, b.Results, 1)
+			gotest.Equal(it, "BenchmarkCopy/size-1024", b.Results[0].Name)
+			gotest.Len(it, b.Results[0].Samples, 2)
+			gotest.Zero(it, b.GOMAXPROCS)
+		})
+		w.It("reads the suffix as GOMAXPROCS when the lines carry one", func(it *gotest.T) {
+			b := gotestbench.FromPackages(buildTree(it, stream("-8")))
+			gotest.Len(it, b.Results, 1)
+			gotest.Equal(it, "BenchmarkCopy/size-1024", b.Results[0].Name)
+			gotest.Len(it, b.Results[0].Samples, 2)
+			gotest.Equal(it, 8, b.GOMAXPROCS)
+		})
+	})
+
 	t.When("a benchmark suite wrapper contains a leaf benchmark", func(w *gotest.T) {
 		w.It("derives Package/Suite/Name and one Sample from the leaf's fields", func(it *gotest.T) {
 			pkgs := buildTree(it, `
@@ -54,6 +142,41 @@ func (s *BaselineTestSuite) TestFromPackages(t *gotest.T) {
 			gotest.InDelta(it, 985.2, sample.NsPerOp, 0.01)
 			gotest.Equal(it, int64(24), sample.BytesPerOp)
 			gotest.Equal(it, int64(3), sample.AllocsPerOp)
+		})
+	})
+
+	t.When("a benchmark method opens sub-benchmarks and reports a metric", func(w *gotest.T) {
+		pkgs := buildTree(it0, `
+{"Action":"output","Package":"example.com/pkg","Output":"goos: linux\n"}
+{"Action":"output","Package":"example.com/pkg","Output":"cpu: Example CPU @ 3.00GHz\n"}
+{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite"}
+{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkSplit"}
+{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkSplit/short"}
+{"Action":"output","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkSplit/short","Output":"BenchmarkFooTestSuite/BenchmarkSplit/short-8   \t 100 \t 10.0 ns/op \t 2.500 widgets/op \t 8 B/op \t 1 allocs/op\n"}
+{"Action":"output","Package":"example.com/pkg","Output":"BenchmarkFooTestSuite/BenchmarkSplit/short-8   \t 100 \t 11.0 ns/op \t 2.600 widgets/op \t 8 B/op \t 1 allocs/op\n"}
+{"Action":"pass","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite","Elapsed":0.01}
+`)
+		b := gotestbench.FromPackages(pkgs)
+
+		w.It("keys each sub-benchmark by its path below the suite", func(it *gotest.T) {
+			gotest.Len(it, b.Results, 1)
+			gotest.Equal(it, "FooTestSuite", b.Results[0].Suite)
+			gotest.Equal(it, "BenchmarkSplit/short", b.Results[0].Name)
+		})
+
+		w.It("keeps the reported metric beside B/op and allocs/op, for every repetition", func(it *gotest.T) {
+			gotest.Len(it, b.Results[0].Samples, 2)
+			first, second := b.Results[0].Samples[0], b.Results[0].Samples[1]
+			gotest.Equal(it, int64(8), first.BytesPerOp)
+			gotest.Equal(it, int64(1), first.AllocsPerOp)
+			gotest.InDelta(it, 2.5, first.Metrics["widgets/op"], 0.001)
+			gotest.InDelta(it, 11.0, second.NsPerOp, 0.001)
+			gotest.InDelta(it, 2.6, second.Metrics["widgets/op"], 0.001)
+		})
+
+		w.It("records the cpu line and GOMAXPROCS the run reported", func(it *gotest.T) {
+			gotest.Equal(it, "Example CPU @ 3.00GHz", b.CPU)
+			gotest.Equal(it, 8, b.GOMAXPROCS)
 		})
 	})
 
@@ -104,6 +227,39 @@ func (s *BaselineTestSuite) TestFromPackages(t *gotest.T) {
 
 			gotest.Empty(it, b.Results)
 		})
+	})
+
+	t.When("the stream files a sub-benchmark's first result line outside it", func(w *gotest.T) {
+		// The leaf has no line of its own: go test filed it at the package,
+		// or under the benchmark above it. Both are read by the line's name.
+		const atPackage = `
+{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite"}
+{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkSplit"}
+{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkSplit/long"}
+{"Action":"output","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkSplit/long","Output":"BenchmarkFooTestSuite/BenchmarkSplit/long\n"}
+{"Action":"output","Package":"example.com/pkg","Output":"BenchmarkFooTestSuite/BenchmarkSplit/long-8   \t 100 \t 10.0 ns/op\n"}
+{"Action":"output","Package":"example.com/pkg","Output":"BenchmarkFooTestSuite/BenchmarkSplit/long-8   \t 100 \t 11.0 ns/op\n"}
+{"Action":"pass","Package":"example.com/pkg","Elapsed":0.02}
+`
+		const underParent = `
+{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite"}
+{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkSplit"}
+{"Action":"run","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkSplit/long"}
+{"Action":"output","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkSplit/long","Output":"BenchmarkFooTestSuite/BenchmarkSplit/long\n"}
+{"Action":"output","Package":"example.com/pkg","Test":"BenchmarkFooTestSuite/BenchmarkSplit","Output":"BenchmarkFooTestSuite/BenchmarkSplit/long-8   \t 100 \t 10.0 ns/op\n"}
+{"Action":"output","Package":"example.com/pkg","Output":"BenchmarkFooTestSuite/BenchmarkSplit/long-8   \t 100 \t 11.0 ns/op\n"}
+{"Action":"pass","Package":"example.com/pkg","Elapsed":0.02}
+`
+		for _, c := range []struct{ where, stream string }{{"at the package", atPackage}, {"under the benchmark above it", underParent}} {
+			w.It("keeps the benchmark with every repetition when the line is "+c.where, func(it *gotest.T) {
+				b := gotestbench.FromPackages(buildTree(it, c.stream))
+				gotest.Len(it, b.Results, 1)
+				gotest.Equal(it, "BenchmarkSplit/long", b.Results[0].Name)
+				gotest.Len(it, b.Results[0].Samples, 2)
+				gotest.InDelta(it, 10.0, b.Results[0].Samples[0].NsPerOp, 0.001)
+				gotest.InDelta(it, 11.0, b.Results[0].Samples[1].NsPerOp, 0.001)
+			})
+		}
 	})
 
 	t.When("a -count=4 run leaves repetitions 2..N as package-level output", func(w *gotest.T) {

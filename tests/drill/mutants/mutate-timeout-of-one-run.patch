@@ -1,0 +1,13 @@
+Expect: ^FAIL .*conformance/audit AuditMutate / AMutantsVerdict / when a mutant's first run outruns its limit and its second run ends in time / judges the mutant by its second run, run alone after the other mutants \(
+Clause: when a mutant's first run outruns its limit and its second run ends in time → judges the mutant by its second run, run alone after the other mutants
+--- a/internal/mutate/schedule.go
++++ b/internal/mutate/schedule.go
+@@ -174,7 +174,7 @@
+ 		again = run
+ 	}
+ 	for i := range out {
+-		if out[i].Verdict != Timeout {
++		if out[i].Verdict != "" {
+ 			continue
+ 		}
+ 		out[i].Verdict = NotJudged

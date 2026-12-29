@@ -1,4 +1,4 @@
-package withfailguard //nolint:stdlib-test
+package withfailguard //nolint:stdlib-test // stdlib tests are this fixture's input
 
 import (
 	"errors"
@@ -269,8 +269,8 @@ func (s *EscapeGuardTestSuite) TestEscape(it *gotest.T) {
 
 func (s *EscapeGuardTestSuite) TestEscapeError(it *gotest.T) {
 	err := errors.New("boom")
-	if err != nil { // want `use NoError instead of if\+Error for error nil check — assertions halt where Error continues`
-		it.T().Error("boom")
+	if err != nil {
+		it.T().Error("boom") // want `use assertions instead — T.Error bypasses the assertion tracer`
 	}
 }
 
@@ -296,8 +296,8 @@ var packageGuard = func(t *gotest.T) {
 	}
 }
 
-// === mixed static operand types: any-typed sides bridge via conversion,
-// the rest fall back to False ===
+// === mixed static operand types: an any-typed side beside a pointer-free
+// concrete type bridges via conversion, the rest fall back to False ===
 
 type mixedErr struct{ msg string }
 
@@ -316,7 +316,7 @@ func TestMixedTypeGuards(t *testing.T) {
 	if row["id"] == "gone" { // want `use NotEqual instead of if\+Fail for == comparison`
 		gotest.Fail(t, "row not deleted")
 	}
-	// no spellable common type — False fallback
+	// an error beside a pointer to one, asserted unequal — False fallback
 	var boom error = &mixedErr{msg: "boom"}
 	target := &mixedErr{msg: "boom"}
 	if boom == target { // want `use False instead of if\+Fail for failure guard`
@@ -327,5 +327,125 @@ func TestMixedTypeGuards(t *testing.T) {
 	ys := []string{"a"}
 	if reflect.DeepEqual(xs, ys) { // want `use False instead of if\+Fail for failure guard`
 		gotest.Fail(t, "should differ")
+	}
+}
+
+// === identity: pointers get Same/NotSame; a struct holding one falls back
+// to False; two errors asserted equal name ErrorIs, and a chain holding
+// such a plan is reported without a fix ===
+
+type node struct{ v int }
+
+type holder struct{ p *node }
+
+func TestIdentityGuards(t *testing.T) {
+	a, b := &node{1}, &node{1}
+	if a == b { // want `use NotSame instead of if\+Fail for pointer == comparison`
+		gotest.Fail(t, "aliased")
+	}
+	if a != b { // want `use Same instead of if\+Fail for pointer != comparison`
+		gotest.Fail(t, "not aliased")
+	}
+	h1, h2 := holder{a}, holder{b}
+	if h1 == h2 { // want `use False instead of if\+Fail for failure guard`
+		gotest.Fail(t, "holders alias")
+	}
+	// a dereference is classified by what it yields
+	if *a == (node{1}) { // want `use NotEqual instead of if\+Fail for == comparison`
+		gotest.Fail(t, "value matched")
+	}
+	ho := &h1
+	if *ho == h2 { // want `use False instead of if\+Fail for failure guard`
+		gotest.Fail(t, "holder matched")
+	}
+	pp := &a
+	if *pp == b { // want `use NotSame instead of if\+Fail for pointer == comparison`
+		gotest.Fail(t, "aliased through a double pointer")
+	}
+	var err error = errSentinel
+	if err != errSentinel { // want `use ErrorIs instead of if\+Fail for error != comparison — errors.Is also matches wrapped errors`
+		gotest.Fail(t, "wrong error")
+	}
+	if err == errSentinel { // want `use False instead of if\+Fail for failure guard`
+		gotest.Fail(t, "sentinel leaked")
+	}
+	if err == nil || err != errSentinel { // want `use Error \+ ErrorIs instead of if\+Fail for or-chained failure guard — errors.Is also matches wrapped errors`
+		gotest.Fail(t, "chained")
+	}
+}
+
+// === a local that shadows gotest ===
+
+func TestShadowedGotest(t *testing.T) {
+	err := errors.New("boom")
+	gotest := "a local"
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = gotest
+}
+
+// === an Each row's T goes on after a failure: guards that end the method or
+// split into several assertions stay unreported, the rest keep their fix ===
+
+type rowEntry struct {
+	p   *node
+	err error
+}
+
+type EachGuardTestSuite struct{}
+
+func (s *EachGuardTestSuite) TestRowGuards(t *gotest.T) {
+	entries := []rowEntry{{}}
+	for row, e := range gotest.Each(t, entries) {
+		if e.err != nil {
+			row.FailNow()
+		}
+		if e.p == nil {
+			gotest.Fail(row, "no node")
+			return
+		}
+		if e.err != nil {
+			row.Errorf("boom")
+			return
+		}
+		if e.p == nil || e.p.v != 1 {
+			gotest.Fail(row, "wrong node")
+		}
+		if e.p == nil {
+			gotest.Fail(row, "no node")
+		} else if e.p.v != 1 {
+			gotest.Fail(row, "wrong node")
+		}
+		r := row
+		var again = (r)
+		if e.err != nil {
+			again.FailNow()
+		}
+		func() {
+			if e.err != nil {
+				r.FailNow()
+			}
+		}()
+		{
+			if e.p == nil {
+				gotest.Fail(row, "no node")
+				return
+			}
+		}
+		if e.err != nil { // want `^use NoError instead of if\+Fail for error nil check$`
+			gotest.Fail(row, "unexpected error")
+		}
+		if e.err != nil { // want `^use NoError instead of if\+Errorf for error nil check$`
+			row.Errorf("unexpected: %v", e)
+		}
+		if e.err != nil { // want `use NoError instead of if\+FailNow for error nil check`
+			t.FailNow()
+		}
+	}
+	for row := range gotest.Each[rowEntry](t, entries) {
+		if entries[0].err != nil {
+			row.FailNow()
+		}
 	}
 }

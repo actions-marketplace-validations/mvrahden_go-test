@@ -1,19 +1,25 @@
 // benchRunner drives `gotest bench --json` for the Bench run profile and the
+import { linkedSession } from "./sessions.js";
 // bench CodeLenses. Benchmarks are deliberate acts: nothing here hooks into
 // save events or watch mode, and invocations run strictly serially — timing
 // numbers taken in parallel are noise.
 
 import * as vscode from "vscode";
 import { spawn } from "node:child_process";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { GoTestController } from "./testController.js";
 import type { DiscoveryCache } from "./discovery.js";
+import { withoutExternalId } from "./types.js";
+import { ManagedChild } from "./managedChild.js";
+import { markFailedRun, type RunEnd } from "./runnerUtils.js";
 import {
   buildCliCommand,
   buildBenchArgs,
   formatCliCommand,
+  offerCliUpgrade,
+  stripGoRunExitEcho,
   type CliCommand,
 } from "./cli.js";
 import {
@@ -64,9 +70,10 @@ export function planBenchInvocations(targets: BenchTarget[]): BenchTarget[] {
  * benchTargetFromItemId decodes a benchmark TestItem id
  * ("<importPath>/<Suite>/<BenchmarkMethod>"). Import paths contain slashes,
  * suite and method names never do, so splitting from the right is exact.
+ * An external twin's marker is dropped: go test knows both by one name.
  */
 export function benchTargetFromItemId(id: string): BenchTarget | undefined {
-  const parts = id.split("/");
+  const parts = withoutExternalId(id).split("/");
   if (parts.length < 3) return undefined;
   const methodName = parts[parts.length - 1];
   const suiteName = parts[parts.length - 2];
@@ -134,6 +141,18 @@ export class BenchRunner {
       byKey.set(item.id, item);
     }
 
+    // The selected items a target covers.
+    const itemsOf = (target: BenchTarget): vscode.TestItem[] =>
+      items.filter((item) => {
+        const t = benchTargetFromItemId(item.id);
+        return (
+          t !== undefined &&
+          t.importPath === target.importPath &&
+          t.suiteName === target.suiteName &&
+          (!target.methodName || t.methodName === target.methodName)
+        );
+      });
+
     const run = this.controller.createTestRun(request, "Go Bench Run");
     for (const item of items) run.started(item);
     try {
@@ -148,17 +167,12 @@ export class BenchRunner {
           }
         },
         onError: (target, message) => {
-          for (const item of items) {
-            const t = benchTargetFromItemId(item.id);
-            if (
-              t &&
-              t.importPath === target.importPath &&
-              t.suiteName === target.suiteName &&
-              (!target.methodName || t.methodName === target.methodName)
-            ) {
-              run.errored(item, new vscode.TestMessage(message));
-            }
+          for (const item of itemsOf(target)) {
+            run.errored(item, new vscode.TestMessage(message));
           }
+        },
+        onEnd: (target, end) => {
+          markFailedRun(run, itemsOf(target), end);
         },
       });
     } finally {
@@ -195,11 +209,53 @@ export class BenchRunner {
     }
 
     const outDir = await mkdtemp(path.join(os.tmpdir(), "gotest-bench-prof-"));
-    const cmd = await buildCliCommand(
-      buildProfileArgs(target, kind, outDir),
-      workspaceDir,
-      this.outputChannel,
-    );
+    // Removed when the run fails or is cancelled, and once pprof, which reads
+    // the profile, has exited.
+    const removeOutDir = () =>
+      rm(outDir, { recursive: true, force: true }).catch(() => {});
+    if (!(await this.runProfiled(target, kind, workspaceDir, outDir))) {
+      await removeOutDir();
+      return;
+    }
+
+    const profile = path.join(outDir, `${kind}.pprof`);
+    // pprof owns its lifetime: it picks a free port and opens the browser.
+    // Detached on purpose — closing the editor must not kill the analysis.
+    const pprof = spawn("go", ["tool", "pprof", "-http=127.0.0.1:0", profile], {
+      cwd: workspaceDir,
+      detached: true,
+      stdio: "ignore",
+    });
+    pprof.on("exit", removeOutDir);
+    pprof.on("error", removeOutDir);
+    pprof.unref();
+    this.outputChannel.info(`[bench] pprof UI launched for ${profile}`);
+  }
+
+  /**
+   * runProfiled runs the profiling bench invocation into outDir and records
+   * its numbers. It reports whether a profile is there to open: false when
+   * the run failed or was cancelled.
+   */
+  private async runProfiled(
+    target: BenchTarget,
+    kind: ProfileKind,
+    workspaceDir: string,
+    outDir: string,
+  ): Promise<boolean> {
+    let cmd: CliCommand;
+    try {
+      cmd = await buildCliCommand(
+        buildProfileArgs(target, kind, outDir),
+        workspaceDir,
+        this.outputChannel,
+      );
+    } catch (err: unknown) {
+      if (offerCliUpgrade(err)) return false;
+      const message = err instanceof Error ? err.message : String(err);
+      vscode.window.showErrorMessage(`gotest bench: ${message}`);
+      return false;
+    }
     this.outputChannel.info(`[bench] ${formatCliCommand(cmd)}`);
 
     const cts = new vscode.CancellationTokenSource();
@@ -211,29 +267,21 @@ export class BenchRunner {
         workspaceDir,
         cts.token,
       );
+      if (cts.token.isCancellationRequested) return false;
       if (stderr.trim()) this.outputChannel.warn(stderr.trimEnd());
       if (!stdout.trim()) {
         throw new Error(`gotest bench exited with code ${code}`);
       }
       this.recordAndLog(parseBenchReport(stdout));
+      return true;
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       vscode.window.showErrorMessage(`gotest bench failed: ${message}`);
-      return;
+      return false;
     } finally {
       if (this.active === cts) this.active = undefined;
       cts.dispose();
     }
-
-    const profile = path.join(outDir, `${kind}.pprof`);
-    // pprof owns its lifetime: it picks a free port and opens the browser.
-    // Detached on purpose — closing the editor must not kill the analysis.
-    spawn("go", ["tool", "pprof", "-http=127.0.0.1:0", profile], {
-      cwd: workspaceDir,
-      detached: true,
-      stdio: "ignore",
-    }).unref();
-    this.outputChannel.info(`[bench] pprof UI launched for ${profile}`);
   }
 
   /**
@@ -248,6 +296,7 @@ export class BenchRunner {
       vscode.window.showInformationMessage("Bench baseline saved.");
       return;
     }
+    if (first.upgradeOffered) return;
     if (!/--save needs a path/.test(first.error)) {
       vscode.window.showErrorMessage(`gotest bench failed: ${first.error}`);
       return;
@@ -264,7 +313,7 @@ export class BenchRunner {
       vscode.window.showInformationMessage(
         `Bench baseline saved to ${picked.fsPath}.`,
       );
-    } else {
+    } else if (!second.upgradeOffered) {
       vscode.window.showErrorMessage(`gotest bench failed: ${second.error}`);
     }
   }
@@ -289,7 +338,9 @@ export class BenchRunner {
       ]);
     }
     if (!outcome.ok) {
-      vscode.window.showErrorMessage(`gotest bench failed: ${outcome.error}`);
+      if (!outcome.upgradeOffered) {
+        vscode.window.showErrorMessage(`gotest bench failed: ${outcome.error}`);
+      }
       return;
     }
 
@@ -298,7 +349,7 @@ export class BenchRunner {
     const gate = outcome.report.gate;
     if (gate?.breached) {
       vscode.window.showWarningMessage(
-        `Bench gate breached: ${gate.worstKey} +${gate.worstPct.toFixed(1)}% exceeds ${gate.thresholdPct}%.`,
+        `Benchmark limit exceeded: ${gate.worstKey} is ${gate.worstPct.toFixed(1)}% worse than its baseline (limit ${gate.thresholdPct}%).`,
       );
     } else {
       vscode.window.showInformationMessage(
@@ -319,12 +370,24 @@ export class BenchRunner {
   private async runWorkspace(
     workspaceDir: string,
     extra: string[],
-  ): Promise<{ ok: true; report: BenchReport } | { ok: false; error: string }> {
-    const cmd = await buildCliCommand(
-      ["bench", "./...", ...extra, "--json"],
-      workspaceDir,
-      this.outputChannel,
-    );
+  ): Promise<
+    | { ok: true; report: BenchReport }
+    | { ok: false; error: string; upgradeOffered?: boolean }
+  > {
+    let cmd: CliCommand;
+    try {
+      cmd = await buildCliCommand(
+        ["bench", "./...", ...extra, "--json"],
+        workspaceDir,
+        this.outputChannel,
+      );
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        upgradeOffered: offerCliUpgrade(err),
+      };
+    }
     this.outputChannel.info(`[bench] ${formatCliCommand(cmd)}`);
 
     const cts = new vscode.CancellationTokenSource();
@@ -356,7 +419,31 @@ export class BenchRunner {
     }
   }
 
+  // execute lists the plan as one session; its stop is a cancel.
   private async execute(
+    plan: BenchTarget[],
+    token: vscode.CancellationToken,
+    hooks: Parameters<BenchRunner["executePlan"]>[2],
+  ): Promise<void> {
+    const first = plan[0];
+    const linked = linkedSession(token, {
+      kind: "bench",
+      folder: first ? (this.cache.getWorkspaceDir(first.importPath) ?? "") : "",
+      target:
+        plan.length === 1 && first
+          ? [first.importPath, first.suiteName, first.methodName]
+              .filter(Boolean)
+              .join(" ")
+          : `${plan.length} targets`,
+    });
+    try {
+      await this.executePlan(plan, linked.token, hooks);
+    } finally {
+      linked.dispose();
+    }
+  }
+
+  private async executePlan(
     plan: BenchTarget[],
     token: vscode.CancellationToken,
     hooks: {
@@ -368,6 +455,9 @@ export class BenchRunner {
         message?: string,
       ) => void;
       onError?: (target: BenchTarget, message: string) => void;
+      // How an invocation that produced a report ended, after its results
+      // and failures were handed on.
+      onEnd?: (target: BenchTarget, end: RunEnd) => void;
     },
   ): Promise<void> {
     for (const target of plan) {
@@ -392,21 +482,33 @@ export class BenchRunner {
         args.push(`-count=${target.count}`);
       }
       args.push("--json");
-      const cmd = await buildCliCommand(args, workspaceDir, this.outputChannel);
+      let cmd: CliCommand;
+      try {
+        cmd = await buildCliCommand(args, workspaceDir, this.outputChannel);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.outputChannel.error(`[bench] ${msg}`);
+        hooks.onError?.(target, msg);
+        continue;
+      }
       this.outputChannel.info(`[bench] ${formatCliCommand(cmd)}`);
 
       let report: BenchReport;
+      let exit: { code: number | null; stderr: string };
       try {
         const { stdout, stderr, code } = await this.spawnBench(
           cmd,
           workspaceDir,
           token,
         );
+        // A cancelled run's numbers are partial: none are recorded.
+        if (token.isCancellationRequested) return;
         if (stderr.trim()) this.outputChannel.warn(stderr.trimEnd());
         if (code !== 0 && !stdout.trim()) {
           throw new Error(`gotest bench exited with code ${code}`);
         }
         report = parseBenchReport(stdout);
+        exit = { code, stderr };
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);
         this.outputChannel.error(`[bench] failed: ${message}`);
@@ -420,6 +522,38 @@ export class BenchRunner {
       this.recordAndLog(report);
       for (const result of report.baseline.results) {
         hooks.onResult?.(result.package, result.suite, result.name, true);
+      }
+      // A failure that names a benchmark lands on it; one of a suite or a
+      // package is part of the reason the run failed.
+      let benchmarkFailed = false;
+      const unplaced: string[] = [];
+      for (const f of report.failures ?? []) {
+        if (f.suite && f.name) {
+          benchmarkFailed = true;
+          hooks.onResult?.(f.package, f.suite, f.name, false, f.output);
+        } else {
+          const where = f.suite ? `${f.package}/${f.suite}` : f.package;
+          unplaced.push(`${where}: ${f.output.split("\n")[0]}`);
+        }
+      }
+      const end: RunEnd = {
+        exitCode: exit.code ?? 1,
+        cancelled: false,
+        // A breached gate is shown by its diagnostics, and explains the exit
+        // only when every failure beside it names a benchmark.
+        failed:
+          benchmarkFailed ||
+          (report.gate?.breached === true && unplaced.length === 0),
+        reason: [stripGoRunExitEcho(exit.stderr), ...unplaced]
+          .filter(Boolean)
+          .join("\n"),
+      };
+      if (hooks.onEnd) {
+        hooks.onEnd(target, end);
+      } else if (end.exitCode !== 0 && !end.failed) {
+        vscode.window.showErrorMessage(
+          `gotest bench failed: ${end.reason.split("\n")[0] || `exit code ${end.exitCode}`}`,
+        );
       }
     }
   }
@@ -460,31 +594,40 @@ export class BenchRunner {
     }
   }
 
-  private spawnBench(
+  // spawnBench runs the CLI as a test run is run: a cancel stops it through
+  // its stdin, and a suite's teardown gets its grace.
+  private async spawnBench(
     cmd: CliCommand,
     cwd: string,
     token: vscode.CancellationToken,
   ): Promise<{ stdout: string; stderr: string; code: number | null }> {
-    return new Promise((resolve, reject) => {
-      const child = spawn(cmd.bin, cmd.args, { cwd });
-      const sub = token.onCancellationRequested(() => child.kill("SIGTERM"));
-      let stdout = "";
-      let stderr = "";
-
-      child.stdout.on("data", (data: Buffer) => {
-        stdout += data.toString();
-      });
-      child.stderr.on("data", (data: Buffer) => {
-        stderr += data.toString();
-      });
-      child.on("close", (code) => {
-        sub.dispose();
-        resolve({ stdout, stderr, code });
-      });
-      child.on("error", (err: Error) => {
-        sub.dispose();
-        reject(err);
-      });
+    const mc = new ManagedChild(cmd.bin, cmd.args, {
+      cwd,
+      kind: "bench",
+      control: true,
     });
+    let stdout = "";
+    let stderr = "";
+    let spawnError: Error | undefined;
+    mc.child.stdout?.on("data", (data: string) => {
+      stdout += data;
+    });
+    mc.child.stderr?.on("data", (data: string) => {
+      stderr += data;
+    });
+    mc.child.on("error", (err: Error) => {
+      spawnError = err;
+    });
+    const sub = token.onCancellationRequested(
+      () => void mc.terminate("teardown"),
+    );
+    try {
+      const { code } = await mc.exited;
+      if (spawnError) throw spawnError;
+      return { stdout, stderr, code };
+    } finally {
+      sub.dispose();
+      mc.dispose();
+    }
   }
 }

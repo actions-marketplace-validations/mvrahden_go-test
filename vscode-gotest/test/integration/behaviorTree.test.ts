@@ -8,7 +8,7 @@
 // tree node rather than two.
 
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
-import { writeFileSync, mkdtempSync } from "node:fs";
+import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
@@ -43,6 +43,7 @@ let cache: DiscoveryCache;
 let controller: GoTestController;
 let fake: FakeTestController;
 let savedGoWork: string | undefined;
+let tmp = "";
 
 const token = {
   isCancellationRequested: false,
@@ -58,11 +59,11 @@ function idsUnder(prefix: string): string[] {
 }
 
 beforeAll(async () => {
-  const tmp = mkdtempSync(path.join(tmpdir(), "gotest-behaviors-"));
+  tmp = mkdtempSync(path.join(tmpdir(), "gotest-behaviors-"));
   const workFile = path.join(tmp, "corpus.work");
   writeFileSync(
     workFile,
-    `go 1.25.0\n\nuse (\n\t${repoRoot}\n\t${path.join(repoRoot, "examples")}\n\t${fixturesDir}\n)\n`,
+    `go 1.26.0\n\nuse (\n\t${repoRoot}\n\t${path.join(repoRoot, "examples")}\n\t${fixturesDir}\n)\n`,
     "utf-8",
   );
   savedGoWork = process.env.GOWORK;
@@ -94,6 +95,7 @@ afterAll(() => {
   if (savedGoWork === undefined) delete process.env.GOWORK;
   else process.env.GOWORK = savedGoWork;
   controller?.dispose();
+  if (tmp) rmSync(tmp, { recursive: true, force: true });
 });
 
 describe("the specification is in the tree before anything runs", () => {
@@ -117,7 +119,7 @@ describe("the specification is in the tree before anything runs", () => {
 
   // The label is what a human reads: the developer's own text spoken in its
   // vocabulary, and the same string `gotest spec` renders for this node, so the
-  // tree and the spec view never spell one behavior two ways. The id stays the
+  // tree and the panel never spell one behavior two ways. The id stays the
   // subtest name, which is what filters and stored results key on.
   it("labels a behavior with the text the developer wrote, not the subtest name", () => {
     const when = controller.findItem(
@@ -150,7 +152,7 @@ describe("the specification is in the tree before anything runs", () => {
     const partial = controller.findItem(
       `${pkg("runtimebehaviors")}/RuntimeBehaviorsTestSuite/TestConditional`,
     );
-    expect(partial?.description).toBe("+ behaviors known only at run time");
+    expect(partial?.description).toBe("+ more named only while running");
     expect(partial?.canResolveChildren).toBe(false);
 
     // Only the behavior that is written unconditionally is declared.
@@ -224,17 +226,23 @@ describe("declared names match the ones go test invents", () => {
     ]);
   });
 
-  it("makes a slash a level, and lets two descriptions share it", () => {
-    expect(
-      idsUnder(`${pkg("duplicates")}/DuplicatesTestSuite/TestSlashGrouping`),
-    ).toEqual([
-      `${pkg("duplicates")}/DuplicatesTestSuite/TestSlashGrouping`,
-      `${pkg("duplicates")}/DuplicatesTestSuite/TestSlashGrouping/a`,
-      `${pkg("duplicates")}/DuplicatesTestSuite/TestSlashGrouping/a/b_grouping`,
-      `${pkg("duplicates")}/DuplicatesTestSuite/TestSlashGrouping/a/b_grouping/shares_the_first_level`,
-      `${pkg("duplicates")}/DuplicatesTestSuite/TestSlashGrouping/a/c_grouping`,
-      `${pkg("duplicates")}/DuplicatesTestSuite/TestSlashGrouping/a/c_grouping/shares_it_too`,
+  // A slash in a description is part of its one level: "a/b grouping" and
+  // "a/c grouping" are siblings under the method, sharing no "a" level.
+  it("keeps a slash inside its description's level", () => {
+    const method = `${pkg("duplicates")}/DuplicatesTestSuite/TestSlashGrouping`;
+    expect(idsUnder(method)).toEqual([
+      method,
+      `${method}/a/b_grouping`,
+      `${method}/a/b_grouping/shares_the_first_level`,
+      `${method}/a/c_grouping`,
+      `${method}/a/c_grouping/shares_it_too`,
     ]);
+    expect(controller.findItem(`${method}/a/b_grouping`)?.parent?.id).toBe(
+      method,
+    );
+    expect(controller.findItem(`${method}/a/c_grouping`)?.parent?.id).toBe(
+      method,
+    );
   });
 
   // A run of slashes is not a separator: "https:// URIs" is one subtest whose
@@ -359,6 +367,12 @@ describe("the run counter has its total up front", () => {
 });
 
 describe("results survive a reload", () => {
+  let dir = "";
+
+  afterAll(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
   // Restoring a stored result does `findItem(id)` and drops anything it cannot
   // resolve. Behavior ids used to exist only during a run, so every behavior
   // result was persisted, aged, and then silently discarded on load. Declaring
@@ -374,7 +388,7 @@ describe("results survive a reload", () => {
   });
 
   it("persists and reloads behavior results under the current store version", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "gotest-restore-"));
+    dir = mkdtempSync(path.join(tmpdir(), "gotest-restore-"));
     const behaviorId = `${pkg("table")}/TableTestSuite/TestClassify/classifying_a_number/zero`;
 
     const store = new TestResultStore({ fsPath: dir });

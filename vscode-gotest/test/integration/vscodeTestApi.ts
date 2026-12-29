@@ -67,16 +67,48 @@ export class FakeTestItem {
 export type Verdict =
   "enqueued" | "started" | "passed" | "failed" | "errored" | "skipped";
 
-// Records what a run reported, keyed by test item id. Later verdicts overwrite
-// earlier ones, which mirrors how the Test Explorer displays an item.
+const TERMINAL: Partial<Record<Verdict, number>> = {
+  passed: 0,
+  skipped: 1,
+  failed: 2,
+  errored: 3,
+};
+
+// What the Test Explorer draws first when a parent's state is derived from
+// its children's.
+const PAINT: Record<Verdict, number> = {
+  started: 6,
+  errored: 5,
+  failed: 4,
+  enqueued: 3,
+  passed: 2,
+  skipped: 1,
+};
+
+// An item as painted reads it: its id and its children.
+export interface PaintedItem {
+  id: string;
+  children: { forEach(fn: (child: PaintedItem) => void): void };
+}
+
+// Records what a run reported, keyed by test item id, as the Test Explorer keeps it: a terminal verdict is not replaced by a lower one.
 export class FakeTestRun {
   readonly verdicts = new Map<string, Verdict>();
   readonly messages = new Map<string, string[]>();
+  // File paths the messages pointed at, as the developer's click would open.
+  readonly locations = new Map<string, string[]>();
   readonly output: string[] = [];
   readonly coverage: unknown[] = [];
   ended = false;
+  name: string | undefined;
 
   private record(item: FakeTestItem, verdict: Verdict): void {
+    const held = this.verdicts.get(item.id);
+    const heldRank = held === undefined ? undefined : TERMINAL[held];
+    if (heldRank !== undefined) {
+      const rank = TERMINAL[verdict];
+      if (rank === undefined || rank < heldRank) return;
+    }
     this.verdicts.set(item.id, verdict);
   }
 
@@ -123,6 +155,13 @@ export class FakeTestRun {
           ? entry
           : ((entry as { message?: string }).message ?? String(entry)),
       );
+      const file = (entry as { location?: { uri?: { fsPath?: string } } })
+        .location?.uri?.fsPath;
+      if (file) {
+        const files = this.locations.get(item.id) ?? [];
+        files.push(file);
+        this.locations.set(item.id, files);
+      }
     }
     this.messages.set(item.id, list);
   }
@@ -132,6 +171,18 @@ export class FakeTestRun {
       .filter(([, v]) => v === verdict)
       .map(([id]) => id)
       .sort();
+  }
+
+  // painted is what the Test Explorer draws on an item: its own state raised
+  // by its children's, as VS Code's getComputedState derives it.
+  painted(item: PaintedItem): Verdict | undefined {
+    let state = this.verdicts.get(item.id);
+    item.children.forEach((child) => {
+      const below = this.painted(child);
+      if (below === undefined) return;
+      if (state === undefined || PAINT[below] > PAINT[state]) state = below;
+    });
+    return state;
   }
 }
 
@@ -160,8 +211,9 @@ export class FakeTestController {
     return profile;
   }
 
-  createTestRun(): FakeTestRun {
+  createTestRun(_request?: unknown, name?: string): FakeTestRun {
     const run = new FakeTestRun();
+    run.name = name;
     this.runs.push(run);
     return run;
   }

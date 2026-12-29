@@ -5,6 +5,7 @@ import { ManagedChild } from "./managedChild.js";
 import { readFile } from "node:fs/promises";
 import type { GoTestController } from "./testController.js";
 import type { DiscoveryCache } from "./discovery.js";
+import type { TestResultStore } from "./testResultStore.js";
 import {
   extractDiagnosticLocation,
   extractTestMessages,
@@ -12,6 +13,8 @@ import {
   parseExpectedActual,
   type TestEvent,
 } from "./outputParser.js";
+import { EXTERNAL_ID, externalInstance, withoutExternalId } from "./types.js";
+import { shownIn, type Shown } from "./runStates.js";
 
 export { killProcessTree };
 
@@ -107,6 +110,8 @@ export function getItemDepth(item: vscode.TestItem): number {
 
 const PACKAGE_TAG = "package";
 
+export { EXTERNAL_ID } from "./types.js";
+
 export function getPackageItem(item: vscode.TestItem): vscode.TestItem {
   let current: vscode.TestItem = item;
   if (current.tags.some((t) => t.id === PACKAGE_TAG)) {
@@ -149,85 +154,256 @@ export function expandToPackages(items: vscode.TestItem[]): vscode.TestItem[] {
   return result.length > 0 ? result : items;
 }
 
-// splitTestPath cuts a go test name into its subtest levels. A single slash
-// separates levels, but a run of them does not: `t.When("https:// URI")` is one
-// subtest whose name happens to contain slashes, and go test reports it that
-// way. Splitting on every slash invented two levels that no run ever produced,
-// so an observed result landed beside its declared behavior instead of on it.
-// The CLI applies the identical rule on both sides of the boundary.
-function splitTestPath(path: string): string[] {
-  const segments: string[] = [];
-  let cur = "";
-  for (let i = 0; i < path.length; i++) {
-    const isSeparator =
-      path[i] === "/" &&
-      (i + 1 >= path.length || path[i + 1] !== "/") &&
-      (i === 0 || path[i - 1] !== "/");
-    if (isSeparator) {
-      segments.push(cur);
-      cur = "";
-    } else {
-      cur += path[i];
-    }
+// OnceLog says each message once: a run's routers share one.
+export class OnceLog {
+  private readonly said = new Set<string>();
+
+  constructor(private readonly sink?: (message: string) => void) {}
+
+  note(message: string): void {
+    if (this.said.has(message)) return;
+    this.said.add(message);
+    this.sink?.(message);
   }
-  if (cur.length > 0) {
-    segments.push(cur);
-  }
-  return segments;
 }
 
-export function resolveTestItem(
+export const UNSTAMPED_LIVE =
+  "[runner] unstamped subtest events; CLI below the floor?";
+
+// TestItemRouter finds the Test Explorer item a package's events belong to,
+// by where the CLI says each test sits: a name's slashes cannot say it, since
+// a label may hold slashes. One router per package per run: later events of
+// a test are looked up by the item its run placed.
+export class TestItemRouter {
+  private readonly placed = new Map<string, vscode.TestItem | undefined>();
+  // Tests a run event placed that no verdict has closed, in start order.
+  private readonly open = new Map<
+    string,
+    { test: string; instance: number; item: vscode.TestItem }
+  >();
+  // Per parent item and written level: the run that first reached it, the
+  // own levels it reported in order, and how many each run has placed.
+  private readonly occurrences = new Map<
+    string,
+    { first: number; owns: string[]; counts: Map<number, number> }
+  >();
+
+  constructor(
+    private readonly controller: GoTestController,
+    private readonly importPath: string,
+    private readonly log: OnceLog = new OnceLog(),
+    // What is said of subtest events without stamps: a live run's CLI is
+    // below the floor, an imported stream is one the CLI could not place.
+    private readonly unstamped = UNSTAMPED_LIVE,
+  ) {}
+
+  // The item an event's results belong to, by its stamps.
+  route(event: TestEvent): vscode.TestItem | undefined {
+    const test = event.Test;
+    if (!test) return undefined;
+    const instance = event.Gotest?.Instance ?? 1;
+    const key = `${instance}\u0000${test}`;
+    if (event.Action !== "run") {
+      if (
+        event.Action === "pass" ||
+        event.Action === "fail" ||
+        event.Action === "skip"
+      ) {
+        this.open.delete(key);
+      }
+      if (this.placed.has(key)) return this.placed.get(key);
+      // A top-level name holds no slash; its item needs no run to find.
+      return test.includes("/") ? undefined : this.topLevel(test, instance);
+    }
+    const item = this.place(test, event.Gotest, instance);
+    this.placed.set(key, item);
+    if (item) this.open.set(key, { test, instance, item });
+    return item;
+  }
+
+  // unfinished is the tests that started and have no verdict yet, in the
+  // order they started.
+  unfinished(): { test: string; instance: number; item: vscode.TestItem }[] {
+    return [...this.open.values()];
+  }
+
+  private place(
+    test: string,
+    stamp: TestEvent["Gotest"],
+    instance: number,
+  ): vscode.TestItem | undefined {
+    const own = stamp?.Subtest;
+    if (own === undefined || own === "") {
+      if (!test.includes("/")) return this.topLevel(test, instance);
+      this.log.note(this.unstamped);
+      return undefined;
+    }
+    if (own === test) return this.topLevel(test, instance);
+    if (!test.endsWith("/" + own)) return undefined;
+    const parentName = test.slice(0, test.length - own.length - 1);
+    const parent = this.placed.get(`${instance}\u0000${parentName}`);
+    if (!parent) return undefined;
+    // The repeat suffix testing appended is part of the id, not the label.
+    const suffix = stamp?.Repeat
+      ? `#${String(stamp.Repeat).padStart(2, "0")}`
+      : "";
+    const written =
+      suffix && own.endsWith(suffix) ? own.slice(0, -suffix.length) : own;
+    const level = this.levelOf(parent.id, written, own, instance);
+    const declared = parent.children.get(`${parent.id}/${level}`);
+    if (declared) return declared;
+    return this.controller.createDynamicSubtest(parent, level, written);
+  }
+
+  // levelOf is the own level a repeated run's test takes under parent: the
+  // one its occurrence had in the first run that reached parent. testing
+  // numbers a repeat's names on from the earlier runs' (TestX#01 in the
+  // second), so the nth "TestX" of every run is one item.
+  private levelOf(
+    parentId: string,
+    written: string,
+    own: string,
+    instance: number,
+  ): string {
+    const key = `${parentId}\u0000${written}`;
+    let seen = this.occurrences.get(key);
+    if (!seen) {
+      seen = { first: instance, owns: [], counts: new Map() };
+      this.occurrences.set(key, seen);
+    }
+    const n = seen.counts.get(instance) ?? 0;
+    seen.counts.set(instance, n + 1);
+    if (instance === seen.first) {
+      seen.owns.push(own);
+      return own;
+    }
+    return seen.owns[n] ?? own;
+  }
+
+  // topLevel is a suite's item, or a generated fuzz wrapper's. A lone suite,
+  // external or not, takes every instance: under -count each is a later run.
+  private topLevel(
+    name: string,
+    instance: number,
+  ): vscode.TestItem | undefined {
+    // Fuzz wrappers are Fuzz<Suite>_<Method> with <Method> starting with
+    // Fuzz. Suite names may hold underscores, so each "_Fuzz" boundary is
+    // tried against the tree; none matching falls through to a suite named
+    // Fuzz*.
+    if (name.startsWith("Fuzz")) {
+      const body = name.slice(4);
+      for (
+        let idx = body.indexOf("_Fuzz");
+        idx >= 0;
+        idx = body.indexOf("_Fuzz", idx + 1)
+      ) {
+        const fuzzItem = this.controller.findItem(
+          `${this.importPath}/${body.slice(0, idx)}/${body.slice(idx + 1)}`,
+        );
+        if (fuzzItem) return fuzzItem;
+      }
+    }
+    const suite = name.startsWith("Test") ? name.slice(4) : name;
+    const plain = `${this.importPath}/${suite}`;
+    // The twin's item exists only when both test packages declare the suite.
+    const twin = this.controller.findItem(`${plain}${EXTERNAL_ID}`);
+    if (twin && externalInstance(instance, true)) return twin;
+    return this.controller.findItem(plain);
+  }
+}
+
+// erroredItem marks an item whose run could not produce a verdict, in the
+// run and in the result store, so a reload and Copy Test Results say so too.
+export function erroredItem(
+  run: vscode.TestRun,
   controller: GoTestController,
-  testPath: string,
-  importPath: string,
-): vscode.TestItem | undefined {
-  const segments = splitTestPath(testPath);
-  if (segments.length === 0) {
-    return undefined;
+  item: vscode.TestItem,
+  message: string,
+): void {
+  run.errored(item, new vscode.TestMessage(message));
+  controller.recordResult(item.id, "errored");
+}
+
+// How one CLI invocation ended.
+export interface RunEnd {
+  exitCode: number;
+  cancelled: boolean;
+  // A failing verdict of this invocation is on an item.
+  failed: boolean;
+  // What the CLI said the run failed for: its stderr or run-level output,
+  // without go run's "exit status N" echo.
+  reason: string;
+  // How the CLI ended when its exit code does not say it failed: a watch
+  // process that died during a cycle. Said in place of the exit code.
+  ended?: string;
+}
+
+// markFailedRun holds the one rule for a run the CLI failed: a non-zero exit
+// that was not a cancel, with no failing verdict to show for it, marks items
+// errored with the reason and the exit code. It reports whether it marked
+// any. store records the verdict, for surfaces that keep verdicts.
+export function markFailedRun(
+  run: vscode.TestRun,
+  items: readonly vscode.TestItem[],
+  end: RunEnd,
+  store?: Pick<GoTestController, "recordResult">,
+): boolean {
+  if (end.exitCode === 0 && end.ended === undefined) return false;
+  if (end.cancelled || end.failed) return false;
+  const message = [end.reason.trim(), end.ended ?? `exit code ${end.exitCode}`]
+    .filter(Boolean)
+    .join("\n\n");
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    run.errored(item, new vscode.TestMessage(message));
+    store?.recordResult(item.id, "errored");
   }
-
-  const firstSegment = segments[0];
-  const suiteName = firstSegment.startsWith("Test")
-    ? firstSegment.slice(4)
-    : firstSegment;
-
-  const suiteId = `${importPath}/${suiteName}`;
-  const suiteItem = controller.findItem(suiteId);
-  if (!suiteItem) {
-    return undefined;
-  }
-
-  if (segments.length === 1) {
-    return suiteItem;
-  }
-
-  const methodName = segments[1];
-  const methodId = `${suiteId}/${methodName}`;
-  const methodItem = controller.findItem(methodId);
-  if (!methodItem) {
-    return undefined;
-  }
-
-  if (segments.length === 2) {
-    return methodItem;
-  }
-
-  let parentItem = methodItem;
-  for (let i = 2; i < segments.length; i++) {
-    const segment = segments[i];
-    // One segment per level: the id is the go test path, which is also what a
-    // statically declared behavior uses. createDynamicSubtest returns the
-    // declared item when there is one and only fabricates when there is not.
-    parentItem = controller.createDynamicSubtest(parentItem, segment, segment);
-  }
-
-  return parentItem;
+  return seen.size > 0;
 }
 
 export interface AppliedResult {
   itemId: string;
   status: "pass" | "fail" | "skip";
   duration?: number;
+}
+
+// BuildOutputs keeps the diagnostics of failed builds until the package
+// verdict that names the build arrives. go test keys them by the build's
+// ImportPath, not by a package: one build can fail several packages.
+export class BuildOutputs {
+  private readonly byBuild = new Map<string, string>();
+
+  // absorb takes a build event and reports whether it was one; every other
+  // event belongs to a package and is the caller's to route.
+  absorb(event: TestEvent): boolean {
+    if (event.Action !== "build-output" && event.Action !== "build-fail") {
+      return false;
+    }
+    if (event.ImportPath && event.Output) {
+      const existing = this.byBuild.get(event.ImportPath) ?? "";
+      this.byBuild.set(event.ImportPath, existing + event.Output);
+    }
+    return true;
+  }
+
+  get(build: string): string {
+    return this.byBuild.get(build) ?? "";
+  }
+}
+
+export interface ApplyOptions {
+  // Where a failed build's diagnostics wait, and the directory the
+  // compiler's relative file names resolve against — the CLI's working
+  // directory, not the package's.
+  builds?: BuildOutputs;
+  buildDir?: string;
+  // The package's router for this run: it remembers where each test sat.
+  router: TestItemRouter;
+  // The package's verdict is an interrupt's, not one of a package that ran
+  // to its end: nothing is recorded.
+  cutOff?: boolean;
 }
 
 export function applyEvent(
@@ -237,9 +413,16 @@ export function applyEvent(
   outputMap: Map<string, string>,
   importPath: string,
   pkgDir: string,
+  options: ApplyOptions,
 ): AppliedResult | undefined {
+  // A twin's or a repeat's later instance reuses the top-level name: its
+  // output is its own.
+  const outputKey =
+    event.Test && (event.Gotest?.Instance ?? 1) > 1
+      ? `${event.Gotest?.Instance}\u0000${event.Test}`
+      : (event.Test ?? "");
   if (event.Action === "output") {
-    const key = event.Test ?? "";
+    const key = outputKey;
     const output = event.Output ?? "";
     if (!(key === "" && isPackageSummaryLine(output))) {
       const existing = outputMap.get(key) ?? "";
@@ -252,9 +435,7 @@ export function applyEvent(
       return undefined;
     }
     const line = event.Output.replace(/\n$/, "\r\n");
-    const testItem = event.Test
-      ? resolveTestItem(controller, event.Test, importPath)
-      : undefined;
+    const testItem = event.Test ? options.router.route(event) : undefined;
     run.appendOutput(line, undefined, testItem);
     return undefined;
   }
@@ -267,14 +448,35 @@ export function applyEvent(
     ) {
       const duration =
         event.Elapsed !== undefined ? event.Elapsed * 1000 : undefined;
+      if (options.cutOff) {
+        const cut = controller.findItem(importPath);
+        if (cut) takeBackPackage(run, controller, cut);
+        return undefined;
+      }
       controller.recordResult(importPath, event.Action, duration);
 
+      // Tests still running when the package failed were cut short: the
+      // process died under them, so they carry no verdict of their own.
+      const cutShort =
+        event.Action === "fail" && !event.FailedBuild
+          ? markCutShort(run, controller, options.router, outputMap)
+          : [];
       const pkgItem = controller.findItem(importPath);
       if (pkgItem) {
         if (event.Action === "fail") {
-          const output = outputMap.get("") ?? "";
-          const message = new vscode.TestMessage(output || "Package failed");
-          const loc = extractDiagnosticLocation(output, pkgDir);
+          let output = outputMap.get("") ?? "";
+          let diagnosticsDir = pkgDir;
+          if (event.FailedBuild) {
+            output = (options.builds?.get(event.FailedBuild) ?? "") + output;
+            diagnosticsDir = options.buildDir ?? pkgDir;
+          }
+          const message = new vscode.TestMessage(
+            output ||
+              (cutShort.length > 0
+                ? `Package failed: no verdict for ${cutShort.join(", ")}`
+                : "Package failed"),
+          );
+          const loc = extractDiagnosticLocation(output, diagnosticsDir);
           if (loc) {
             message.location = new vscode.Location(
               vscode.Uri.file(loc.file),
@@ -287,6 +489,7 @@ export function applyEvent(
         } else {
           run.skipped(pkgItem);
         }
+        settleUnder(run, pkgItem);
         resolveAncestorsOf(run, pkgItem, controller);
       }
       return { itemId: importPath, status: event.Action, duration };
@@ -294,7 +497,7 @@ export function applyEvent(
     return undefined;
   }
 
-  const item = resolveTestItem(controller, event.Test, importPath);
+  const item = options.router.route(event);
   if (!item) {
     return undefined;
   }
@@ -312,12 +515,12 @@ export function applyEvent(
       controller.recordResult(item.id, "pass", duration, at);
       return { itemId: item.id, status: "pass", duration };
     case "fail": {
-      const output = outputMap.get(event.Test) ?? "";
+      const output = outputMap.get(outputKey) ?? "";
       const testMessages = extractTestMessages(output, pkgDir);
       const vscodeMessages = testMessages.map((msg) => {
         const parsed = parseExpectedActual(msg.message);
         const message = new vscode.TestMessage(
-          parsed
+          parsed?.compact
             ? `${msg.message.split("\n")[0].replace(/:\s*$/, "")}: expected ${parsed.expected}, actual ${parsed.actual}`
             : msg.message,
         );
@@ -367,14 +570,111 @@ export function applyEvent(
   return undefined;
 }
 
+// markCutShort errors the innermost tests the router holds open, with what
+// they printed, and fails the suites and methods above them. It returns the
+// innermost test paths, in start order.
+function markCutShort(
+  run: vscode.TestRun,
+  controller: GoTestController,
+  router: TestItemRouter,
+  outputMap: Map<string, string>,
+): string[] {
+  const open = router.unfinished();
+  const innermost: string[] = [];
+  for (const t of open) {
+    const hasOpenChild = open.some(
+      (other) =>
+        other.instance === t.instance && other.test.startsWith(t.test + "/"),
+    );
+    if (hasOpenChild) {
+      run.failed(t.item, []);
+      controller.recordResult(t.item.id, "fail");
+      continue;
+    }
+    const key = t.instance > 1 ? `${t.instance}\u0000${t.test}` : t.test;
+    const output = (outputMap.get(key) ?? "").trimEnd();
+    erroredItem(
+      run,
+      controller,
+      t.item,
+      "No verdict: the package failed while this test was running." +
+        (output ? "\n\n" + output : ""),
+    );
+    innermost.push(t.test);
+  }
+  return innermost;
+}
+
+// settleUnder resolves what a finished package's run still shows running
+// below it: a leaf no event reached is skipped, a container takes its
+// children's state (failed, else passed, else skipped). A suite that holds
+// only fuzz targets gets no event of its own and would stay queued.
+export function settleUnder(run: vscode.TestRun, item: vscode.TestItem): void {
+  item.children.forEach((child) => settleItem(run, child));
+}
+
+function settleItem(
+  run: vscode.TestRun,
+  item: vscode.TestItem,
+): Shown | undefined {
+  const kids: (Shown | undefined)[] = [];
+  item.children.forEach((child) => kids.push(settleItem(run, child)));
+  const shown = shownIn(run, item.id);
+  if (shown !== "running") return shown;
+  if (kids.includes("failed")) {
+    run.failed(item, []);
+    return "failed";
+  }
+  if (kids.includes("passed")) {
+    run.passed(item);
+    return "passed";
+  }
+  run.skipped(item);
+  return "skipped";
+}
+
+// skipRunningUnder shows skipped what a run still shows running below an
+// item. It derives nothing: a suite that did not end gets no verdict.
+function skipRunningUnder(run: vscode.TestRun, item: vscode.TestItem): void {
+  item.children.forEach((child) => {
+    if (shownIn(run, child.id) === "running") run.skipped(child);
+    skipRunningUnder(run, child);
+  });
+}
+
+// takeBackPackage returns a package an interrupt cut off to no result: its
+// own verdict is forgotten and shown skipped, with what still ran below it,
+// and the folders above it derived again. What finished below keeps its result.
+function takeBackPackage(
+  run: vscode.TestRun,
+  controller: GoTestController,
+  pkgItem: vscode.TestItem,
+): void {
+  controller.forgetResult(pkgItem.id);
+  run.skipped(pkgItem);
+  skipRunningUnder(run, pkgItem);
+  resolveAncestorsOf(run, pkgItem, controller);
+}
+
+// isInterruptEvent says the CLI's run was interrupted: its run-level
+// "interrupted" booking, or the run's close with the interrupt's exit code.
+function isInterruptEvent(event: TestEvent): boolean {
+  return (
+    event.RunLevel === true &&
+    (event.Package === "interrupted" || event.Result?.ExitCode === 130)
+  );
+}
+
 export function applyResults(
   controller: GoTestController,
   run: vscode.TestRun,
   events: TestEvent[],
   importPath: string,
   pkgDir: string,
+  options: Partial<ApplyOptions> = {},
 ): AppliedResult[] {
   const outputMap = new Map<string, string>();
+  const router = options.router ?? new TestItemRouter(controller, importPath);
   const applied: AppliedResult[] = [];
   for (const event of events) {
     const result = applyEvent(
@@ -384,10 +684,132 @@ export function applyResults(
       outputMap,
       importPath,
       pkgDir,
+      { ...options, router },
     );
     if (result) applied.push(result);
   }
   return applied;
+}
+
+// StreamApplier applies one run's events as they arrive in pieces. A test's
+// output and a build's diagnostics accumulate across pieces until the verdict
+// that reads them, so where a pipe happened to split the stream changes
+// nothing about the message a failure carries.
+export class StreamApplier {
+  private readonly outputMaps = new Map<string, Map<string, string>>();
+  private readonly builds = new BuildOutputs();
+  private readonly routers = new Map<string, TestItemRouter>();
+  // Packages the events named that have no directory here.
+  readonly unknownPackages = new Set<string>();
+  // Packages whose own verdict the events carried.
+  readonly reported = new Set<string>();
+  // What the CLI said about the run itself (RunLevel output), line by line.
+  readonly runLevel: string[] = [];
+  // The stream said the run was interrupted.
+  interrupted = false;
+  // Packages a test of failed, in the stream: their fail is a verdict.
+  private readonly testFailed = new Set<string>();
+  // A test failed, or a package fail was applied that is not cut off.
+  private anyFail = false;
+
+  constructor(
+    private readonly controller: GoTestController,
+    private readonly run: vscode.TestRun,
+    private readonly packageDir: (importPath: string) => string | undefined,
+    // Where the compiler's relative file names resolve: the CLI's cwd.
+    private readonly buildDir: string,
+    // Says once per run what could not be routed.
+    private readonly log: OnceLog = new OnceLog(),
+    private readonly unstamped = UNSTAMPED_LIVE,
+    // A stop was asked of the run: from then on a package's fail with no
+    // failing test is the stop's, not a verdict.
+    private readonly stopped: () => boolean = () => false,
+    // The CLI marks the packages an interrupt cut off: an unmarked fail is a verdict.
+    private readonly marks = false,
+  ) {}
+
+  // A fail event of a known package was applied that is a verdict.
+  get failed(): boolean {
+    return this.anyFail;
+  }
+
+  apply(events: TestEvent[]): AppliedResult[] {
+    const applied: AppliedResult[] = [];
+    for (const event of events) {
+      if (this.builds.absorb(event)) continue;
+      if (typeof event.Package !== "string") continue;
+      // The CLI books the run's own failure (shared fixtures, an interrupt,
+      // the global deadline) under a package of its own. No item holds it.
+      if (event.RunLevel === true) {
+        if (event.Action === "output" && event.Output) {
+          const line = event.Output.replace(/\n$/, "");
+          this.runLevel.push(line);
+          this.run.appendOutput(`[${event.Package}] ${line}\r\n`);
+        }
+        if (isInterruptEvent(event)) this.interrupted = true;
+        continue;
+      }
+      const dir = this.packageDir(event.Package);
+      if (!dir) {
+        this.unknownPackages.add(event.Package);
+        continue;
+      }
+      let outputMap = this.outputMaps.get(event.Package);
+      if (!outputMap) {
+        outputMap = new Map();
+        this.outputMaps.set(event.Package, outputMap);
+      }
+      let router = this.routers.get(event.Package);
+      if (!router) {
+        router = new TestItemRouter(
+          this.controller,
+          event.Package,
+          this.log,
+          this.unstamped,
+        );
+        this.routers.set(event.Package, router);
+      }
+      const verdict =
+        !event.Test &&
+        (event.Action === "pass" ||
+          event.Action === "fail" ||
+          event.Action === "skip");
+      const genuine = !!event.FailedBuild || this.testFailed.has(event.Package);
+      // A marked verdict is the interrupt's. A CLI that does not mark leaves
+      // it to be read from the moment: a fail once the run was stopped.
+      const cutOff =
+        verdict &&
+        !genuine &&
+        (event.Interrupted === true ||
+          (!this.marks &&
+            event.Action === "fail" &&
+            (this.interrupted || this.stopped())));
+      const result = applyEvent(
+        this.controller,
+        this.run,
+        event,
+        outputMap,
+        event.Package,
+        dir,
+        {
+          builds: this.builds,
+          buildDir: this.buildDir,
+          router,
+          cutOff,
+        },
+      );
+      if (event.Action === "fail" && event.Test) {
+        this.testFailed.add(event.Package);
+        this.anyFail = true;
+      }
+      if (verdict && !cutOff) {
+        if (event.Action === "fail") this.anyFail = true;
+        this.reported.add(event.Package);
+      }
+      if (result) applied.push(result);
+    }
+    return applied;
+  }
 }
 
 export interface SpawnResult {
@@ -405,11 +827,18 @@ export async function spawnTestProcess(
   label: string,
   env?: Record<string, string>,
   onStdoutLine?: (line: string) => void,
+  onStderrLine?: (line: string) => void,
 ): Promise<SpawnResult> {
-  const mc = new ManagedChild(bin, args, { cwd, env, kind: "test" });
+  const mc = new ManagedChild(bin, args, {
+    cwd,
+    env,
+    kind: "test",
+    control: true,
+  });
   let stdout = "";
   let stderr = "";
   let lineBuffer = "";
+  let stderrLineBuffer = "";
   let spawnError: Error | undefined;
 
   // Line assembly is the caller's job: ManagedChild decodes the stream so a
@@ -431,19 +860,31 @@ export async function spawnTestProcess(
     }
   });
 
+  // Each stderr line is logged as it arrives, so a slow build's notice is
+  // stamped when the CLI said it. Fuzzing also reads crasher detail off it.
+  const stderrLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    outputChannel.warn(`[${label}] stderr: ${line.trimEnd()}`);
+    onStderrLine?.(trimmed);
+  };
   mc.child.stderr?.on("data", (chunk: string) => {
     stderr += chunk;
+    stderrLineBuffer += chunk;
+    const lines = stderrLineBuffer.split("\n");
+    stderrLineBuffer = lines.pop() ?? "";
+    for (const line of lines) stderrLine(line);
   });
 
   mc.child.on("error", (err: Error) => {
     spawnError = err;
   });
 
-  // A run: SIGTERM is what starts fixture teardown, so it gets the teardown
+  // A run: the stop is what starts fixture teardown, so it gets the teardown
   // grace rather than the prompt one.
   const cancelListener = token.onCancellationRequested(() => {
     outputChannel.info(
-      `[${label}] cancellation requested, sending SIGTERM (pid ${mc.pid})`,
+      `[${label}] cancellation requested, stopping (pid ${mc.pid})`,
     );
     void mc.terminate("teardown");
   });
@@ -460,18 +901,39 @@ export async function spawnTestProcess(
         onStdoutLine(remaining);
       }
     }
-    if (stderr) {
-      for (const line of stderr.split("\n")) {
-        if (line.trim()) {
-          outputChannel.warn(`[${label}] stderr: ${line}`);
-        }
-      }
-    }
+    stderrLine(stderrLineBuffer);
     return { stdout, stderr, exitCode: code ?? 1 };
   } finally {
     cancelListener.dispose();
     mc.dispose();
   }
+}
+
+// isFuzzMethodLabel mirrors the framework's own method classification: an
+// optional X_/F_ marker prefix, then "Fuzz" plus at least one character.
+// Fuzz methods live in the same tree position as Test methods but map to
+// top-level generated wrappers (Fuzz<Suite>_<Method>), not to subtests of
+// ^Test<Suite>$ — the filter grammar differs, so classification matters.
+export function isFuzzMethodLabel(label: string): boolean {
+  return /^(?:X_|F_)?Fuzz./.test(label);
+}
+
+// itemTestPath is the go test path a filter built from item asks for: the
+// suite's top-level test with the item's own segments below it, or a fuzz
+// target's generated wrapper. Undefined for a package or anything above one.
+export function itemTestPath(item: vscode.TestItem): string | undefined {
+  const depth = getPackageDepth(item);
+  if (depth <= 0) return undefined;
+  let method = item;
+  while (getPackageDepth(method) > 2) method = method.parent!;
+  if (depth >= 2 && isFuzzMethodLabel(method.label) && method.parent) {
+    const rest = item.id.slice(method.id.length);
+    return `Fuzz${method.parent.label}_${method.label}${rest}`;
+  }
+  const pkg = getPackageItem(item);
+  // The twin marker is an id detail; go test knows both twins by one name.
+  const rest = item.id.slice(pkg.id.length + 1);
+  return `Test${withoutExternalId(rest)}`;
 }
 
 export function buildRunFilter(items: vscode.TestItem[]): string | undefined {
@@ -481,28 +943,34 @@ export function buildRunFilter(items: vscode.TestItem[]): string | undefined {
 
   const suiteGroups = new Map<
     string,
-    { wholeSuite: boolean; methods: string[]; subtests: string[] }
+    {
+      wholeSuite: boolean;
+      methods: string[];
+      fuzzers: string[];
+      subtests: string[];
+    }
   >();
+  const groupFor = (suiteName: string) => {
+    let group = suiteGroups.get(suiteName);
+    if (!group) {
+      group = { wholeSuite: false, methods: [], fuzzers: [], subtests: [] };
+      suiteGroups.set(suiteName, group);
+    }
+    return group;
+  };
 
   for (const item of items) {
     const depth = getPackageDepth(item);
 
     if (depth === 1) {
-      const suiteName = item.label;
-      let group = suiteGroups.get(suiteName);
-      if (!group) {
-        group = { wholeSuite: false, methods: [], subtests: [] };
-        suiteGroups.set(suiteName, group);
-      }
-      group.wholeSuite = true;
+      groupFor(item.label).wholeSuite = true;
     } else if (depth === 2) {
-      const suiteName = item.parent!.label;
-      let group = suiteGroups.get(suiteName);
-      if (!group) {
-        group = { wholeSuite: false, methods: [], subtests: [] };
-        suiteGroups.set(suiteName, group);
+      const group = groupFor(item.parent!.label);
+      if (isFuzzMethodLabel(item.label)) {
+        group.fuzzers.push(item.label);
+      } else {
+        group.methods.push(methodSegmentOf(item));
       }
-      group.methods.push(item.label);
     } else if (depth >= 3) {
       let current = item;
       const subtestParts: string[] = [];
@@ -511,34 +979,56 @@ export function buildRunFilter(items: vscode.TestItem[]): string | undefined {
         // the developer wrote ("classifying a number") while go test knows it
         // by its rewritten name ("classifying_a_number"). Filtering on the
         // label would never match.
-        subtestParts.unshift(subtestSegmentOf(current));
+        subtestParts.unshift(methodSegmentOf(current));
         current = current.parent!;
       }
-      const methodName = current.label;
+      const methodName = methodSegmentOf(current);
+      const methodLabel = current.label;
       const suiteName = current.parent!.label;
-      let group = suiteGroups.get(suiteName);
-      if (!group) {
-        group = { wholeSuite: false, methods: [], subtests: [] };
-        suiteGroups.set(suiteName, group);
+      const group = groupFor(suiteName);
+      if (isFuzzMethodLabel(methodLabel)) {
+        // Seed subtests of a fuzz target live under its top-level wrapper.
+        group.subtests.push(
+          `^Fuzz${suiteName}_${methodName}$/^${subtestParts
+            .map(escapeRunPattern)
+            .join("/")}$`,
+        );
+      } else {
+        group.subtests.push(
+          `^Test${suiteName}$/^${methodName}$/^${subtestParts
+            .map(escapeRunPattern)
+            .join("/")}$`,
+        );
       }
-      group.subtests.push(
-        `^Test${suiteName}$/^${methodName}$/^${subtestParts
-          .map(escapeRunPattern)
-          .join("/")}$`,
-      );
     }
   }
 
   const filters: string[] = [];
   for (const [suiteName, group] of suiteGroups) {
     if (group.wholeSuite) {
-      filters.push(`^Test${suiteName}$`);
-    } else if (group.subtests.length > 0) {
+      // Parity with CLI package runs: a whole-suite selection must replay
+      // the suite's fuzz seeds too. The generated wrappers are top-level
+      // Fuzz<Suite>_* functions that ^Test<Suite>$ can never match, and
+      // the runner honors explicit filters verbatim — so the widening has
+      // to happen here. A suite without fuzz targets matches nothing
+      // extra, which is why this is unconditional.
+      filters.push(`^Test${suiteName}$`, `^Fuzz${suiteName}_.*$`);
+      continue;
+    }
+    if (group.subtests.length > 0) {
       filters.push(...group.subtests);
     } else if (group.methods.length === 1) {
       filters.push(`^Test${suiteName}$/^${group.methods[0]}$`);
     } else if (group.methods.length > 1) {
       filters.push(`^Test${suiteName}$/^(${group.methods.join("|")})$`);
+    }
+    // Fuzz targets are top-level names, disjoint from the ^Test<Suite>$
+    // grammar above — selecting one alongside test methods or subtests
+    // must include both, so these are additive rather than part of the
+    // else-if chain. Overlap with a seed subtest of the same target is
+    // harmless: the alternatives union into one -run regex.
+    for (const fuzzer of group.fuzzers) {
+      filters.push(`^Fuzz${suiteName}_${fuzzer}$`);
     }
   }
 
@@ -600,12 +1090,58 @@ export function computeWildcard(
   return result.length < importPaths.length ? result : undefined;
 }
 
+// KnownPackages are the discovered packages a widened pattern must not reach
+// beyond the selection; dir-relative patterns resolve against workspaceDir.
+export interface KnownPackages {
+  workspaceDir: string;
+  packages: { importPath: string; dir: string }[];
+}
+
 /**
  * Determines the gotest package patterns for a batch of packages.
  * Uses workspace patterns (from go.work) when available and the common
  * prefix equals the module path. Otherwise falls back to computeWildcard.
+ * Focus is run-wide, so a pattern that would also match a discovered package
+ * outside the selection is dropped for the exact import paths.
  */
 export function resolveRunPatterns(
+  importPaths: string[],
+  modulePath: string | undefined,
+  workspacePatterns?: string[],
+  known?: KnownPackages,
+): string[] | undefined {
+  const patterns = widenRunPatterns(importPaths, modulePath, workspacePatterns);
+  if (!patterns || !known) return patterns;
+  const selected = new Set(importPaths);
+  const reachesOutside = known.packages.some(
+    (pkg) =>
+      !selected.has(pkg.importPath) &&
+      patterns.some((pattern) =>
+        patternCovers(pattern, pkg, known.workspaceDir),
+      ),
+  );
+  return reachesOutside ? undefined : patterns;
+}
+
+// patternCovers reports whether a go package pattern matches pkg: an import
+// path or `<path>/...`, or a `./`-relative directory pattern.
+export function patternCovers(
+  pattern: string,
+  pkg: { importPath: string; dir: string },
+  workspaceDir: string,
+): boolean {
+  const recursive = pattern === "..." || pattern.endsWith("/...");
+  const base = pattern === "..." ? "" : pattern.replace(/\/\.\.\.$/, "");
+  if (pattern.startsWith(".")) {
+    const rel = path.relative(path.resolve(workspaceDir, base), pkg.dir);
+    if (rel === "") return true;
+    return recursive && !rel.startsWith("..") && !path.isAbsolute(rel);
+  }
+  if (pkg.importPath === base) return true;
+  return recursive && pkg.importPath.startsWith(base + "/");
+}
+
+function widenRunPatterns(
   importPaths: string[],
   modulePath: string | undefined,
   workspacePatterns?: string[],
@@ -677,6 +1213,18 @@ export function getPackageDir(
   return cache.getPackage(pkg.id)?.dir;
 }
 
+export function isStructuralId(id: string): boolean {
+  return (
+    id.startsWith("dir:") ||
+    id.startsWith("wsFolder:") ||
+    id.startsWith("module:")
+  );
+}
+
+// resolveAncestorsOf derives the folders above an item from what their
+// children show now: running while any is running in this run, else failed
+// if any failed, else passed if any passed. A folder's own stored result is
+// never read; a child the run did not touch counts by its stored verdict.
 export function resolveAncestorsOf(
   run: vscode.TestRun,
   item: vscode.TestItem,
@@ -684,47 +1232,117 @@ export function resolveAncestorsOf(
 ): void {
   let current = item.parent;
   while (current) {
-    let anyFailed = false;
-    let allResolved = true;
-    current.children.forEach((child) => {
-      const result = controller.getResult(child.id);
-      if (result) {
-        if (result.status === "fail") anyFailed = true;
-        return;
-      }
-      const isStructural =
-        child.id.startsWith("dir:") ||
-        child.id.startsWith("wsFolder:") ||
-        child.id.startsWith("module:");
-      if (isStructural) {
-        const r = resolveItemRecursive(run, child, controller);
-        if (r.anyResolved) {
-          if (r.anyFailed) anyFailed = true;
-        } else {
-          allResolved = false;
-        }
-      } else {
-        allResolved = false;
-      }
-    });
-    if (!allResolved) break;
+    const state = childrenState(run, controller, current);
+    if (state === "running") break;
     run.started(current);
-    if (anyFailed) {
-      run.failed(current, []);
-    } else {
-      run.passed(current);
-    }
-    controller.recordResult(current.id, anyFailed ? "fail" : "pass", undefined);
+    if (state === "failed") run.failed(current, []);
+    else if (state === "passed") run.passed(current);
+    else run.skipped(current);
     current = current.parent;
   }
 }
 
+function childrenState(
+  run: vscode.TestRun,
+  controller: GoTestController,
+  item: vscode.TestItem,
+): Shown | undefined {
+  let running = false;
+  let failed = false;
+  let passed = false;
+  item.children.forEach((child) => {
+    const s = currentState(run, controller, child);
+    // A folder below shows what it derives, as this one is about to.
+    if (isStructuralId(child.id) && s && s !== "running") {
+      run.started(child);
+      if (s === "failed") run.failed(child, []);
+      else run.passed(child);
+    }
+    if (s === "running") running = true;
+    else if (s === "failed") failed = true;
+    else if (s === "passed") passed = true;
+  });
+  if (running) return "running";
+  if (failed) return "failed";
+  if (passed) return "passed";
+  return undefined;
+}
+
+function currentState(
+  run: vscode.TestRun,
+  controller: GoTestController,
+  item: vscode.TestItem,
+): Shown | undefined {
+  if (isStructuralId(item.id)) return childrenState(run, controller, item);
+  const shown = shownIn(run, item.id);
+  if (shown) return shown === "skipped" ? undefined : shown;
+  const stored = controller.getResult(item.id)?.status;
+  if (stored === "fail" || stored === "errored") return "failed";
+  if (stored === "pass") return "passed";
+  return undefined;
+}
+
+// restoreStoredResults shows the stored verdicts as one run, so a reload
+// starts from what the last session saw. It returns how many landed on an
+// item: a stored id with no item is a test that no longer exists, or one the
+// tree cannot name yet.
+export function restoreStoredResults(
+  controller: GoTestController,
+  store: TestResultStore,
+): number {
+  const run = controller.createTestRun(
+    new vscode.TestRunRequest(),
+    "Restored Results",
+  );
+  let applied = 0;
+  const stale: string[] = [];
+  store.forEach((result, itemId) => {
+    // A folder's state is derived from its children, never kept.
+    if (isStructuralId(itemId)) {
+      stale.push(itemId);
+      return;
+    }
+    const item = controller.findItem(itemId);
+    if (!item) return;
+    applied++;
+    switch (result.status) {
+      case "pass":
+        run.passed(item, result.duration);
+        break;
+      case "fail":
+        run.failed(
+          item,
+          [new vscode.TestMessage("(restored from previous session)")],
+          result.duration,
+        );
+        break;
+      case "skip":
+        run.skipped(item);
+        break;
+      case "errored":
+        run.errored(
+          item,
+          new vscode.TestMessage("(errored in the previous session)"),
+        );
+        break;
+    }
+  });
+  for (const id of stale) store.delete(id);
+  resolveAncestorItems(run, controller, true);
+  run.end();
+  return applied;
+}
+
+// resolveAncestorItems derives every container's state from what is below
+// it. With storedOnly a package without a result of its own is not derived
+// from its tests and counts for nothing in its folders.
 export function resolveAncestorItems(
   run: vscode.TestRun,
   controller: GoTestController,
+  storedOnly = false,
 ): void {
   controller.testController.items.forEach((item) => {
-    resolveItemRecursive(run, item, controller);
+    resolveItemRecursive(run, item, controller, storedOnly);
   });
 }
 
@@ -732,25 +1350,45 @@ function resolveItemRecursive(
   run: vscode.TestRun,
   item: vscode.TestItem,
   controller: GoTestController,
+  storedOnly: boolean,
 ): { anyFailed: boolean; anyResolved: boolean } {
-  const directResult = controller.getResult(item.id);
+  const isStructural = isStructuralId(item.id);
+  const directResult = isStructural ? undefined : controller.getResult(item.id);
   const isPackage = item.tags.some((t) => t.id === "package");
-  const isStructural =
-    item.id.startsWith("dir:") ||
-    item.id.startsWith("wsFolder:") ||
-    item.id.startsWith("module:");
 
   if (directResult && !isPackage && !isStructural) {
-    return { anyFailed: directResult.status === "fail", anyResolved: true };
+    return {
+      anyFailed:
+        directResult.status === "fail" || directResult.status === "errored",
+      anyResolved: true,
+    };
+  }
+
+  if (storedOnly && isPackage && !directResult) {
+    return { anyFailed: false, anyResolved: false };
   }
 
   let anyFailed = false;
   let anyResolved = false;
   item.children.forEach((child) => {
-    const r = resolveItemRecursive(run, child, controller);
+    const r = resolveItemRecursive(run, child, controller, storedOnly);
     if (r.anyResolved) anyResolved = true;
     if (r.anyFailed) anyFailed = true;
   });
+
+  // A package an interrupt cut off has no result, whatever its tests showed.
+  if (isPackage && !directResult && shownIn(run, item.id) === "skipped") {
+    return { anyFailed: false, anyResolved: false };
+  }
+
+  // A package the run failed or errored keeps that verdict: its passing
+  // children do not make it green.
+  if (
+    isPackage &&
+    (directResult?.status === "errored" || directResult?.status === "fail")
+  ) {
+    return { anyFailed: true, anyResolved: true };
+  }
 
   if (anyResolved) {
     run.started(item);
@@ -759,17 +1397,14 @@ function resolveItemRecursive(
     } else {
       run.passed(item);
     }
-    if (isStructural) {
-      controller.recordResult(item.id, anyFailed ? "fail" : "pass", undefined);
-    }
   }
 
   return { anyFailed, anyResolved };
 }
 
-// subtestSegmentOf returns the single go test path segment an item adds to its
+// methodSegmentOf returns the single go test path segment an item adds to its
 // parent. Ids are the test path, so the segment is what follows the parent's id.
-function subtestSegmentOf(item: vscode.TestItem): string {
+export function methodSegmentOf(item: vscode.TestItem): string {
   const parentId = item.parent?.id;
   if (parentId && item.id.startsWith(parentId + "/")) {
     return item.id.slice(parentId.length + 1);

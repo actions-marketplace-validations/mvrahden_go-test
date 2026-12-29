@@ -1,4 +1,4 @@
 ---
 title: "gotest"
-description: "A go test code generator: struct-based suites with lifecycle hooks, BDD structure, and spec output for AI workflows. Zero reflection, zero runtime deps."
+description: "A test-suite framework and runner for Go. See which tests a branch changed or removed and which passed without recording an assertion."
 ---

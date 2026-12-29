@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -10,6 +11,8 @@ import (
 // CacheFixture is a fixture-typed field (ends in "Fixture") for the
 // bench-fixture-io testdata below.
 type CacheFixture struct{}
+
+func (f *CacheFixture) BeforeAll(context.Context) error { return nil }
 
 type ParserBenchTestSuite struct{}
 
@@ -32,7 +35,7 @@ func (s *ParserBenchTestSuite) BenchmarkWithN(b *testing.B) {
 	}
 }
 
-func (s *ParserBenchTestSuite) BenchmarkSuppressed(b *gotest.B) { //nolint:bench-loop
+func (s *ParserBenchTestSuite) BenchmarkSuppressed(b *gotest.B) { //nolint:bench-loop // the suppression under test
 	_ = 1
 }
 
@@ -112,7 +115,7 @@ func (s *CacheBenchTestSuite) BenchmarkNInsideLoop(b *testing.B) { // want `benc
 // line of the block) rather than on the same line as the declaration — the
 // doc-comment suppression path.
 //
-//nolint:bench-fixture-io
+//nolint:bench-fixture-io // the suppression under test
 func (s *CacheBenchTestSuite) BenchmarkDocSuppressed(b *gotest.B) {
 	for b.Loop() {
 		_ = s.fixture
@@ -141,6 +144,27 @@ func (s *WaitBenchTestSuite) BenchmarkConsistentlyInNLoop(b *testing.B) {
 	}
 }
 
+// Looping through the escape is still the loop: no bench-loop, and the wait inside is seen.
+func (s *WaitBenchTestSuite) BenchmarkLoopThroughEscape(b *gotest.B) {
+	for b.B().Loop() { // want `Loop is available on gotest.B — unnecessary B escape`
+		time.Sleep(time.Millisecond) // want `benchmark WaitBenchTestSuite.BenchmarkLoopThroughEscape calls time.Sleep inside the measured loop — this times the wait, not the code; move it outside the loop`
+	}
+}
+
+func (s *WaitBenchTestSuite) BenchmarkNThroughEscape(b *gotest.B) {
+	for i := 0; i < b.B().N; i++ {
+		time.Sleep(time.Millisecond) // want `benchmark WaitBenchTestSuite.BenchmarkNThroughEscape calls time.Sleep inside the measured loop — this times the wait, not the code; move it outside the loop`
+	}
+}
+
+// An alias of the escape is followed to the loop it drives.
+func (s *WaitBenchTestSuite) BenchmarkLoopThroughAlias(b *gotest.B) {
+	tb := b.B()
+	for tb.Loop() { // want `Loop is available on gotest.B — unnecessary B escape`
+		time.Sleep(time.Millisecond) // want `benchmark WaitBenchTestSuite.BenchmarkLoopThroughAlias calls time.Sleep inside the measured loop — this times the wait, not the code; move it outside the loop`
+	}
+}
+
 // BenchmarkSleepAboveLoop settles before the measured region — clean.
 func (s *WaitBenchTestSuite) BenchmarkSleepAboveLoop(b *gotest.B) {
 	time.Sleep(time.Millisecond)
@@ -152,6 +176,48 @@ func (s *WaitBenchTestSuite) BenchmarkSleepAboveLoop(b *gotest.B) {
 // BenchmarkSleepSuppressed opts out per line — a deliberate settle.
 func (s *WaitBenchTestSuite) BenchmarkSleepSuppressed(b *gotest.B) {
 	for b.Loop() {
-		time.Sleep(time.Millisecond) //nolint:bench-wait
+		time.Sleep(time.Millisecond) //nolint:bench-wait // the suppression under test
+	}
+}
+
+// settle sleeps two calls below the loop that calls pause.
+func settle() {
+	time.Sleep(time.Millisecond) // want `benchmark WaitBenchTestSuite.BenchmarkSleepInHelper calls time.Sleep inside the measured loop — this times the wait, not the code; move it outside the loop`
+}
+
+func pause() { settle() }
+
+// A wait reached through helpers is reported where it stands.
+func (s *WaitBenchTestSuite) BenchmarkSleepInHelper(b *gotest.B) {
+	for b.Loop() {
+		pause()
+	}
+}
+
+// A helper that waits above the loop is not timed.
+func (s *WaitBenchTestSuite) BenchmarkHelperAboveLoop(b *gotest.B) {
+	pause()
+	for b.Loop() {
+		_ = 1
+	}
+}
+
+func (s *CacheBenchTestSuite) query() any { return s.fixture }
+
+func (s *CacheBenchTestSuite) lookup() any { return s.query() }
+
+// A fixture read through a suite method called in the loop fires at the header.
+func (s *CacheBenchTestSuite) BenchmarkReadInMethod(b *gotest.B) { // want `benchmark CacheBenchTestSuite.BenchmarkReadInMethod reads fixture-backed state s.fixture inside the measured loop — hoist the read above the loop, or you are timing whatever backs the fixture`
+	for b.Loop() {
+		_ = s.lookup()
+	}
+}
+
+func (s *CacheBenchTestSuite) count() int { return s.cache }
+
+// A suite method that reads no fixture field stays clean.
+func (s *CacheBenchTestSuite) BenchmarkMethodNoFixture(b *gotest.B) {
+	for b.Loop() {
+		_ = s.count()
 	}
 }

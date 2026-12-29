@@ -1,34 +1,43 @@
 ---
-title: "gotest Reference — Naming Conventions, Lifecycle, Assertions & More"
+title: "Reference"
 description: "Technical reference for gotest: naming conventions, suite lifecycle, fixture model, type-safe assertions, coverage, and CLI commands for Go test suites."
 keywords: "go test lifecycle hooks, go bdd naming conventions, go test assertions, go coverage calculation, go test suite reference, gotest"
-layout: "single"
+layout: "reference"
 aliases: ["/reference.html"]
 ---
 
   <div class="page">
-    <header class="page-header">
+    <header class="head"><div class="wrap">
       <h1>Reference</h1>
-      <p>The mental model behind gotest. Learn the conventions once — the rest follows.</p>
-    </header>
+      <p>Hooks, assertions, configuration, flags and lint rules of v1.43. In your terminal, run <code>gotest</code> commands as <code>go tool gotest</code>. Find full Go signatures on <a href="https://pkg.go.dev/github.com/mvrahden/go-test/pkg/gotest">pkg.go.dev</a>.</p>
+    </div></header>
 
-    <div class="toc">
-      <div class="toc-title">Contents</div>
+    <div class="wrap cols">
+    <aside class="toc">
+      <div id="finder" hidden>
+        <label for="lookup">Filter by name</label>
+        <input id="lookup" type="search" placeholder="Equal, --ci, BeforeAll" />
+        <p id="matches" role="status"></p>
+      </div>
+      <details open><summary>Contents</summary>
       <ol>
-        <li><a href="#conceptual-model">Conceptual Model</a> <span class="toc-desc">— how Go constructs map to spec concepts</span></li>
-        <li><a href="#naming-conventions">Naming Conventions</a> <span class="toc-desc">— suffixes, prefixes, and lifecycle methods</span></li>
-        <li><a href="#lifecycle">Suite Lifecycle</a> <span class="toc-desc">— execution order, hooks, and parallel modes</span></li>
-        <li><a href="#test-dsl">Test DSL</a> <span class="toc-desc">— When/It, data-driven tests, snapshots, polling</span></li>
-        <li><a href="#fixtures">Fixtures</a> <span class="toc-desc">— package fixtures, DAG ordering, shared fixtures</span></li>
-        <li><a href="#assertions">Assertions</a> <span class="toc-desc">— type-safe generics for equality, errors, collections</span></li>
-        <li><a href="#configuration">Configuration</a> <span class="toc-desc">— project file, suite config, fixture config</span></li>
-        <li><a href="#coverage">Coverage</a> <span class="toc-desc">— statement-weighted calculation and thresholds</span></li>
-        <li><a href="#cli">CLI Reference</a> <span class="toc-desc">— commands, flags, go test passthrough</span></li>
-        <li><a href="#linter">Linter</a> <span class="toc-desc">— rule tiers, suppression, exit codes</span></li>
-        <li><a href="#ci-integration">CI Integration</a> <span class="toc-desc">— summary output, GitHub Action, PR annotations</span></li>
-      </ol>
-    </div>
+        <li><a href="#conceptual-model">Conceptual Model</a></li>
+        <li><a href="#naming-conventions">Naming Conventions</a></li>
+        <li><a href="#lifecycle">Suite Lifecycle</a></li>
+        <li><a href="#test-dsl">Test DSL</a></li>
+        <li><a href="#fixtures">Fixtures</a></li>
+        <li><a href="#assertions">Assertions</a></li>
+        <li><a href="#configuration">Configuration</a></li>
+        <li><a href="#coverage">Coverage</a></li>
+        <li><a href="#benchmarking">Benchmarking</a></li>
+        <li><a href="#fuzzing">Fuzzing</a></li>
+        <li><a href="#cli">CLI Reference</a></li>
+        <li><a href="#linter">Linter</a></li>
+        <li><a href="#ci-integration">CI Integration</a></li>
+      </ol></details>
+    </aside>
 
+    <div class="ref-content">
     <!-- 1. Conceptual Model -->
     <section class="ref-section" id="conceptual-model">
       <h2>Conceptual Model</h2>
@@ -41,7 +50,7 @@ aliases: ["/reference.html"]
         <tbody>
           <tr><td><code>struct</code></td><td>Subject</td><td><code>UserServiceTestSuite</code></td></tr>
           <tr><td><code>method</code></td><td>Capability</td><td><code>TestCreate</code></td></tr>
-          <tr><td><code>When()</code></td><td>Context</td><td><code>"when email is valid"</code></td></tr>
+          <tr><td><code>When()</code></td><td>Context</td><td><code>"email is new"</code></td></tr>
           <tr><td><code>It()</code></td><td>Behavior</td><td><code>"creates the user"</code></td></tr>
           <tr><td><code>Each()</code></td><td>Variants</td><td><code>"standard format"</code>, <code>"missing @"</code></td></tr>
         </tbody>
@@ -49,15 +58,15 @@ aliases: ["/reference.html"]
 
       <p>Naming conventions at the struct and method level, plus string descriptions in <code>When</code> and <code>It</code>, form a complete specification. The tool generates the wiring and can render the full spec in human-readable form:</p>
 
-      <div class="diagram">UserService
+      <pre class="diagram" tabindex="0">UserService
   Create
-    when email is valid
+    when email is new
       <span class="g">&#10003;</span> creates the user
       <span class="g">&#10003;</span> sends a welcome email
     when email already exists
       <span class="g">&#10003;</span> returns ErrDuplicate
   Delete
-    <span class="g">&#10003;</span> soft-deletes the user</div>
+    <span class="g">&#10003;</span> soft-deletes the user</pre>
 
       <p>This isn't a separate reporting layer — it's the same test hierarchy rendered differently. The spec view and the test output always agree because they come from the same source.</p>
     </section>
@@ -74,7 +83,7 @@ aliases: ["/reference.html"]
         </thead>
         <tbody>
           <tr><td><code>*TestSuite</code></td><td>Test suite. Each generates a <code>func Test*</code> entry point.</td></tr>
-          <tr><td><code>*Fixture</code></td><td>Package fixture. Shared setup for all suites in a package.</td></tr>
+          <tr><td><code>*Fixture</code></td><td>Package fixture. Setup each suite of a package can bind; set up per suite.</td></tr>
           <tr><td><code>*SharedFixture</code></td><td>Cross-package fixture. Runs in a subprocess, state transfers via JSON.</td></tr>
         </tbody>
       </table>
@@ -90,7 +99,7 @@ aliases: ["/reference.html"]
           <tr><td><code>AfterAll</code></td><td>Runs once after all tests. Registered as cleanup, so it always runs.</td></tr>
           <tr><td><code>BeforeEach</code></td><td>Runs before every test case.</td></tr>
           <tr><td><code>AfterEach</code></td><td>Runs after every test case. Deferred, so it runs even on fatal errors.</td></tr>
-          <tr><td><code>SuiteGuard()</code></td><td>Returns a reason to skip the suite, or empty string to run. Evaluated at runtime.</td></tr>
+          <tr><td><code>SuiteGuard()</code></td><td>Returns a reason to skip the suite, or empty string to run. Evaluated at runtime, before the suite's fixtures are set up.</td></tr>
           <tr><td><code>SuiteConfig()</code></td><td>Returns timeout, parallelism, and fail-fast settings.</td></tr>
           <tr><td><code>FixtureConfig()</code></td><td>Returns timeout and retry settings for package fixtures.</td></tr>
           <tr><td><code>SharedFixtureConfig()</code></td><td>Returns timeout and retry settings for shared fixtures.</td></tr>
@@ -110,7 +119,7 @@ aliases: ["/reference.html"]
       </table>
 
       <div class="callout">
-        <code>F_</code> and <code>X_</code> work on both types and methods. <code>X_</code> takes precedence over <code>F_</code>. Use <code>--ci</code> to fail the build if any focus prefix is committed and to enable snapshot read-only mode. CI mode is auto-detected from the <code>CI</code> environment variable.
+        <code>F_</code> and <code>X_</code> work on both types and methods. <code>X_</code> takes precedence over <code>F_</code>. Use <code>--ci</code> to fail the build if any focus prefix is committed or a test passed without an assertion, and to enable snapshot read-only mode. CI mode is auto-detected from the <code>CI</code> environment variable.
       </div>
     </section>
 
@@ -120,11 +129,11 @@ aliases: ["/reference.html"]
       <p class="lead">Predictable execution order with guaranteed cleanup — even on panics and fatal errors.</p>
 
       <h3>Execution order</h3>
-      <div class="diagram">BeforeAll
+      <pre class="diagram" tabindex="0">BeforeAll
 <span class="d">├──</span> BeforeEach <span class="d">→</span> Test A <span class="d">→</span> AfterEach <span class="d">(deferred)</span>
 <span class="d">├──</span> BeforeEach <span class="d">→</span> Test B <span class="d">→</span> AfterEach <span class="d">(deferred)</span>
 <span class="d">├──</span> BeforeEach <span class="d">→</span> Test C <span class="d">→</span> AfterEach <span class="d">(deferred)</span>
-AfterAll <span class="d">(via t.Cleanup — always runs)</span></div>
+AfterAll <span class="d">(via t.Cleanup — always runs)</span></pre>
 
       <p>All hooks are optional. Unimplemented hooks are no-ops. <code>AfterAll</code> is registered before <code>BeforeAll</code> runs, so cleanup happens even if setup fails. <code>AfterEach</code> is deferred, so it runs even on <code>t.Fatal()</code>.</p>
 
@@ -154,8 +163,8 @@ AfterAll <span class="d">(via t.Cleanup — always runs)</span></div>
       </div>
 
       <h3>Parallel execution</h3>
-      <p><strong>Suite-level:</strong> Each suite runs as a separate subprocess — full process isolation with zero shared state between suites. This is automatic.</p>
-      <p><strong>Method-level:</strong> Opt-in via <code>SuiteConfig{Parallel: true}</code>. Requires a returning <code>BeforeEach</code> so each parallel test gets its own state.</p>
+      <p><strong>Suite-level:</strong> Each suite runs in its own process. Suites can still share external resources, such as a database.</p>
+      <p><strong>Method-level:</strong> Opt-in via <code>SuiteConfig{Parallel: true}</code>. Per-test state lives in the context a returning <code>BeforeEach</code> provides, never on the shared suite struct; the generator rejects a <code>BeforeEach</code> that returns nothing in a parallel suite, and a suite without per-test state needs none.</p>
     </section>
 
     <!-- 4. Test DSL -->
@@ -167,14 +176,14 @@ AfterAll <span class="d">(via t.Cleanup — always runs)</span></div>
       <p><code>When</code> groups context. <code>It</code> specifies behavior. Nest them freely to build a specification tree:</p>
       <div class="code-block">
         <pre><span class="kw">func</span> (s *<span class="tp">MySuite</span>) <span class="fn">TestCreate</span>(t *gotest.T) {
-    t.When(<span class="st">"when email is valid"</span>, <span class="kw">func</span>(w *gotest.T) {
+    t.When(<span class="st">"email is new"</span>, <span class="kw">func</span>(w *gotest.T) {
         w.It(<span class="st">"creates the user"</span>, <span class="kw">func</span>(it *gotest.T) {
             err := s.svc.Create(ctx, validUser)
             gotest.NoError(it, err)
         })
     })
 
-    t.When(<span class="st">"when email already exists"</span>, <span class="kw">func</span>(w *gotest.T) {
+    t.When(<span class="st">"email already exists"</span>, <span class="kw">func</span>(w *gotest.T) {
         w.It(<span class="st">"returns ErrDuplicate"</span>, <span class="kw">func</span>(it *gotest.T) {
             s.svc.Create(ctx, validUser)
             err := s.svc.Create(ctx, validUser)
@@ -199,7 +208,7 @@ AfterAll <span class="d">(via t.Cleanup — always runs)</span></div>
 }</pre>
       </div>
       <div class="callout">
-        Each entry becomes a subtest. Uses the <code>Desc</code> or <code>Name</code> field for the test name, falls back to <code>#0</code>, <code>#1</code>, etc.
+        Each entry becomes a subtest. Uses the <code>Desc</code> or <code>Name</code> field for the test name, falls back to <code>#0</code>, <code>#1</code>, etc. A failing assertion on a row's <code>t</code> fails the row and the method while the row and the rows after it still run, so one run reports every failing row; a row that calls <code>FailNow</code> or skips ends the method there (<a href="https://github.com/mvrahden/go-test/blob/main/specs/lifecycle/spec.md#requirement-each-rows">Each rows</a>).
       </div>
 
       <h3>Snapshot testing</h3>
@@ -209,7 +218,7 @@ AfterAll <span class="d">(via t.Cleanup — always runs)</span></div>
 gotest.MatchSnapshot(t, render(other), <span class="st">"variant"</span>)  <span class="cm">// explicit snapshot name</span></pre>
       </div>
       <p>Snapshots are stored in <code>testdata/__snapshots__/</code> next to the test file. On first run, the snapshot is created. On subsequent runs, the output is compared and failures include a diff. Snapshot entries are written in deterministic order and are thread-safe — parallel test methods can use <code>MatchSnapshot</code> without coordination.</p>
-      <p>Update all snapshots with <code>gotest --update-snapshots ./...</code> or <code>GOTEST_UPDATE_SNAPSHOTS=1 go test ./...</code> when running <code>go test</code> directly.</p>
+      <p>Update all snapshots with <code>gotest --update-snapshots ./...</code>.</p>
 
       <h3>Async polling</h3>
       <p>Package-level functions for polling conditions. Callbacks receive <code>*gotest.R</code> — an assertion recorder that captures failures without propagating them:</p>
@@ -243,7 +252,7 @@ gotest.MatchSnapshot(t, render(other), <span class="st">"variant"</span>)  <span
 
     <section class="ref-section" id="fixtures">
       <h2>Fixtures</h2>
-      <p class="lead">Expensive setup — databases, containers, external services — defined once, shared across suites.</p>
+      <p class="lead">Expensive setup — databases, containers, external services — defined once, wired into every suite that needs it.</p>
 
       <h3>Package fixtures</h3>
       <p>Any struct ending in <code>Fixture</code> is a package fixture. Suites reference it via a named pointer field:</p>
@@ -263,10 +272,12 @@ gotest.MatchSnapshot(t, render(other), <span class="st">"variant"</span>)  <span
 
       <p>Fixture hooks use <code>(ctx context.Context) error</code> signatures. Errors are reported with automatic attribution — <code>E2EFixture.BeforeAll failed: connection refused</code>.</p>
 
+      <p>A package fixture lives as long as the suite that binds it: set up before the suite's <code>BeforeAll</code>, torn down after its <code>AfterAll</code>, also when a test panics or the run is stopped. Setup that must happen once per run belongs in a shared fixture. A suite sets up only the fixtures it binds and their dependencies, so a fixture it does not use never delays or fails it.</p>
+
       <p>Package fixtures support all four lifecycle hooks. <code>BeforeEach</code>/<code>AfterEach</code> wrap every individual test case, running outside the suite's own hooks:</p>
-      <div class="diagram">Fixture.BeforeEach
+      <pre class="diagram" tabindex="0">Fixture.BeforeEach
   <span class="d">└──</span> Suite.BeforeEach <span class="d">→</span> Test <span class="d">→</span> Suite.AfterEach
-Fixture.AfterEach</div>
+Fixture.AfterEach</pre>
 
       <h3>Nesting</h3>
       <p>Fixtures compose through named pointer fields — the same pattern suites use to reference fixtures. A fixture can depend on multiple other fixtures. The generator resolves dependencies and wires the lifecycle automatically:</p>
@@ -302,15 +313,15 @@ Fixture.AfterEach</div>
 }</pre>
       </div>
       <p>Dependencies are set up first. Independent fixtures set up in parallel; teardown runs in reverse:</p>
-      <div class="diagram">DBFixture.BeforeAll <span class="d">───┐</span>
+      <pre class="diagram" tabindex="0">DBFixture.BeforeAll <span class="d">───┐</span>
                        <span class="d">├──</span> APIFixture.BeforeAll
-CacheFixture.BeforeAll <span class="d">┘</span>
-                             <span class="d">└──</span> Suite.BeforeAll
-                                   <span class="d">├──</span> Suite.BeforeEach <span class="d">→</span> Test <span class="d">→</span> Suite.AfterEach
+CacheFixture.BeforeAll <span class="d">┘</span>     <span class="d">│</span>
+                             <span class="d">├──</span> Suite.BeforeAll
+                             <span class="d">│</span>     <span class="d">└──</span> Suite.BeforeEach <span class="d">→</span> Test <span class="d">→</span> Suite.AfterEach
                              <span class="d">└──</span> Suite.AfterAll
                        <span class="d">┌──</span> APIFixture.AfterAll
-DBFixture.AfterAll <span class="d">────┘</span>
-CacheFixture.AfterAll <span class="d">─┘</span></div>
+DBFixture.AfterAll <span class="d">────┤</span>
+CacheFixture.AfterAll <span class="d">─┘</span></pre>
 
       <h3>Shared fixtures</h3>
       <p>Structs ending in <code>SharedFixture</code> run in a subprocess and share state across packages via JSON serialization. Resources that can't serialize (connection pools, caches) are reconstructed in each test process via <code>Hydrate</code>:</p>
@@ -342,7 +353,7 @@ CacheFixture.AfterAll <span class="d">─┘</span></div>
       </div>
 
       <h3>SharedFixture dependencies</h3>
-      <p>SharedFixtures can depend on other SharedFixtures via pointer fields — the same pattern used by package fixtures. <code>BeforeAll</code> runs in dependency order (parents first, independent fixtures in parallel). Cyclic dependencies are rejected at resolution time.</p>
+      <p>SharedFixtures can depend on other SharedFixtures via pointer fields — the same pattern used by package fixtures. <code>BeforeAll</code> runs in dependency order (parents first, independent fixtures in parallel). Cyclic dependencies are rejected at generation time.</p>
       <div class="code-block">
         <pre><span class="kw">type</span> <span class="tp">SchemaSharedFixture</span> <span class="kw">struct</span> {
     Postgres *<span class="tp">PostgresSharedFixture</span>  <span class="cm">// dependency — Postgres starts first</span>
@@ -363,9 +374,12 @@ CacheFixture.AfterAll <span class="d">─┘</span></div>
     <!-- 5. Assertions -->
     <section class="ref-section" id="assertions">
       <h2>Assertions</h2>
-      <p class="lead">Type-safe generics with compile-time checking. Zero external dependencies. Works with both <code>*gotest.T</code> and <code>*testing.T</code>.</p>
+      <p class="lead">Type-safe generics with compile-time checking. Zero external dependencies. Works with <code>*gotest.T</code>, <code>*testing.T</code>, <code>*gotest.B</code> and <code>*gotest.F</code>.</p>
       <div class="callout">
-        Assertion failures automatically trace back to the test call site. Helper functions don't need <code>t.Helper()</code> — the framework resolves the outermost caller from the test file.
+        Assertion failures automatically trace back to the test call site. Helper functions don't need <code>t.Helper()</code> — the failure is located at the line that failed, a helper's included, and the message names the outermost caller from the test file.
+      </div>
+      <div class="callout">
+        Every leaf counts its assertions. One that passes having made none is vacuous: the spec marks it, the run names it and <code>--ci</code> fails the run (<a href="https://github.com/mvrahden/go-test/blob/main/specs/cli/spec.md#requirement-passes-without-an-assertion-under-ci-mode">Passes without an assertion under CI mode</a>). A test that checks by other means declares it with <code>t.AssertsBy("&lt;how&gt;")</code>, and the reason shows beside it (<a href="https://github.com/mvrahden/go-test/blob/main/specs/assertions/spec.md#requirement-declaring-how-a-test-asserts">Declaring how a test asserts</a>).
       </div>
 
       <h3>Equality &amp; identity</h3>
@@ -374,11 +388,13 @@ CacheFixture.AfterAll <span class="d">─┘</span></div>
         <tbody>
           <tr><td><code>Equal(t, expected, actual)</code></td><td>Deep equality. Cross-type comparison is a compile error. Failures include a diff.</td></tr>
           <tr><td><code>NotEqual(t, a, b)</code></td><td>Inverse of Equal.</td></tr>
+          <tr><td><code>Same(t, expected, actual)</code></td><td>Both pointers point to the same value: identity, never structure.</td></tr>
+          <tr><td><code>NotSame(t, a, b)</code></td><td>Distinct pointers.</td></tr>
           <tr><td><code>Zero(t, value)</code></td><td>Value equals its zero value.</td></tr>
           <tr><td><code>NotZero(t, value)</code></td><td>Value is not zero.</td></tr>
           <tr><td><code>Nil(t, obj)</code></td><td>Nil check for non-comparable nilables (slices, maps, funcs). Type-guarded; comparable nilables use <code>Zero</code>.</td></tr>
           <tr><td><code>NotNil(t, obj)</code></td><td>Inverse of Nil.</td></tr>
-          <tr><td><code>Empty(t, obj)</code></td><td>Slice, map, string, or channel is empty.</td></tr>
+          <tr><td><code>Empty(t, obj)</code></td><td>Nil, or a string, slice, map, channel or array of length 0; a pointer is followed. Any other type fails the type guard.</td></tr>
           <tr><td><code>NotEmpty(t, obj)</code></td><td>Not empty.</td></tr>
         </tbody>
       </table>
@@ -429,6 +445,7 @@ CacheFixture.AfterAll <span class="d">─┘</span></div>
           <tr><td><code>TimeIsNow(t, ts, tolerance)</code></td><td>Timestamp is approximately now.</td></tr>
           <tr><td><code>True(t, v)</code> / <code>False(t, v)</code></td><td>Boolean checks.</td></tr>
           <tr><td><code>Panics(t, fn)</code></td><td>Function panics. Returns the recovered value.</td></tr>
+          <tr><td><code>MatchSnapshot(t, value, name...)</code></td><td>Value matches the test's section of <code>testdata/__snapshots__/&lt;TestName&gt;.snap</code> beside the test file; written on the first run or with <code>--update-snapshots</code>.</td></tr>
           <tr><td><code>Fail(t, msgAndArgs...)</code></td><td>Explicit immediate failure.</td></tr>
           <tr><td><code>Must(val, ok)</code></td><td>Unwraps <code>(T, error)</code> and <code>(T, bool)</code> pairs. Panics on error or false — for test setup, not assertions.</td></tr>
         </tbody>
@@ -441,6 +458,8 @@ CacheFixture.AfterAll <span class="d">─┘</span></div>
           <tr><td><code>Eventually(t, timeout, tick, fn)</code></td><td>Poll <code>func(poll *R)</code> until assertions pass or timeout.</td></tr>
           <tr><td><code>Consistently(t, duration, tick, fn)</code></td><td>Assert <code>func(poll *R)</code> holds for the full duration.</td></tr>
           <tr><td><code>Go(t, fn)</code></td><td>Run <code>fn</code> on a goroutine that captures panics and re-raises them on the test's goroutine. Returns a <code>wait</code> func; also registered as cleanup.</td></tr>
+          <tr><td><code>Bubble(t, fn)</code></td><td>Run <code>func(bt *T)</code> in a <code>testing/synctest</code> bubble, on its fake clock: time moves only when every goroutine in it is blocked. Assert on <code>bt</code>; <code>It</code>, <code>When</code>, <code>Each</code>, <code>Parallel</code> and the outer <code>t</code> fail inside it.</td></tr>
+          <tr><td><code>Settle(bt)</code></td><td>Wait until every other goroutine in the bubble is blocked, so what they wrote is safe to read.</td></tr>
         </tbody>
       </table>
       <div class="callout">
@@ -460,12 +479,12 @@ CacheFixture.AfterAll <span class="d">─┘</span></div>
       <h3>Precedence</h3>
       <p>There are two independent configuration scopes:</p>
       <p><strong>Project scope</strong> — CLI flags override the project file. These control the test runner itself:</p>
-      <div class="diagram">1. CLI flags            <span class="d">--setup-timeout=2m, --min=80, --debounce=500ms</span>
-2. Project file         <span class="d">.gotest.yml — checked into the repo</span></div>
+      <pre class="diagram" tabindex="0">1. CLI flags            <span class="d">--setup-timeout=2m, --min=80, --debounce=500ms</span>
+2. Project file         <span class="d">.gotest.yml — checked into the repo</span></pre>
       <p><strong>Code scope</strong> — marker methods override built-in presets. These control individual suites and fixtures:</p>
-      <div class="diagram">1. In-code config       <span class="d">SuiteConfig(), FixtureConfig(), SharedFixtureConfig()</span>
-2. Built-in defaults    <span class="d">DefaultSuiteConfig(), DefaultFixtureConfig()</span></div>
-      <p>The two scopes are independent — they don't override each other. For shared fixture timeouts specifically, <code>--setup-timeout</code> is an outer wall-clock budget on the entire setup phase, while <code>SharedFixtureConfig().Timeout</code> is an inner per-fixture deadline. Both run concurrently — whichever fires first wins. When <code>--setup-timeout</code> is omitted, the default outer budget of 2 minutes applies; set it to <code>0</code> to disable the outer budget and let only the per-fixture timeouts govern.</p>
+      <pre class="diagram" tabindex="0">1. In-code config       <span class="d">SuiteConfig(), FixtureConfig(), SharedFixtureConfig()</span>
+2. Built-in defaults    <span class="d">DefaultSuiteConfig(), DefaultFixtureConfig()</span></pre>
+      <p>The two scopes are independent — they don't override each other. For shared fixture timeouts specifically, <code>--setup-timeout</code> is an outer wall-clock budget on the entire setup phase, while <code>SharedFixtureConfig().Timeout</code> is an inner per-fixture deadline. Both run concurrently — whichever fires first wins. When <code>--setup-timeout</code> is omitted, the outer budget is the fixtures' declared budgets, 30s until the first reports; set it to <code>0</code> to disable the outer budget and let only the per-fixture timeouts govern.</p>
 
       <h3>Project file — <code>.gotest.yml</code></h3>
       <p>Place a <code>.gotest.yml</code> in your project root. gotest finds it by walking up from the working directory, stopping at the first match or at a <code>go.mod</code> boundary. CLI flags always take precedence; zero or omitted fields use defaults.</p>
@@ -473,13 +492,14 @@ CacheFixture.AfterAll <span class="d">─┘</span></div>
         <thead><tr><th>Field</th><th>Type</th><th>Default</th><th>CLI override</th><th>Effect</th></tr></thead>
         <tbody>
           <tr><td><code>tags</code></td><td>string</td><td><em>none</em></td><td><code>-tags</code></td><td>Build tags, comma-separated (e.g. <code>"integration,e2e"</code>).</td></tr>
-          <tr><td><code>setup-timeout</code></td><td>duration</td><td>2m</td><td><code>--setup-timeout</code></td><td>Total budget for all shared fixture setup. <code>0</code> disables.</td></tr>
+          <tr><td><code>setup-timeout</code></td><td>duration</td><td>the fixtures' declared budgets, 30s until the first reports</td><td><code>--setup-timeout</code></td><td>Total budget for all shared fixture setup. <code>0</code> disables.</td></tr>
           <tr><td><code>timeout</code></td><td>duration</td><td>15m</td><td><code>--timeout</code></td><td>Global pipeline deadline. <code>0</code> disables.</td></tr>
           <tr><td><code>min-coverage</code></td><td>int</td><td>0 (off)</td><td><code>--min</code></td><td>Minimum coverage percentage, 0–100.</td></tr>
           <tr><td><code>parallel</code></td><td>int</td><td>0 (auto)</td><td><code>--parallel</code></td><td>Total concurrent test method budget. 0 means 2×GOMAXPROCS, auto-halved under <code>-race</code>/<code>-msan</code>/<code>-asan</code>.</td></tr>
           <tr><td><code>compile-parallel</code></td><td>int</td><td>0 (auto)</td><td><code>--compile-parallel</code></td><td>Concurrent compilation processes. 0 means NumCPU, auto-halved under <code>-race</code>/<code>-msan</code>/<code>-asan</code>.</td></tr>
           <tr><td><code>debounce</code></td><td>duration</td><td>200ms</td><td><code>--debounce</code></td><td>Watch mode re-run delay.</td></tr>
-          <tr><td><code>lint.skip</code></td><td>[string]</td><td><em>none</em></td><td>—</td><td>Non-integrity lint rules to disable: <code>assertion-simplify</code>, <code>assertion-redundant</code>, <code>fail-guard</code>, <code>t-escape</code>, <code>stdlib-test</code>, <code>testify</code>.</td></tr>
+          <tr><td><code>lint.skip</code></td><td>[string]</td><td><em>none</em></td><td>—</td><td>Non-integrity lint rules to disable: <code>assertion-redundant</code>, <code>assertion-simplify</code>, <code>behavior-wording</code>, <code>bench-fixture-io</code>, <code>bench-wait</code>, <code>config-no-deadline</code>, <code>fail-guard</code>, <code>fuzz-hook-io</code>, <code>fuzz-no-oracle</code>, <code>fuzz-raw-seed</code>, <code>fuzz-seed</code>, <code>stdlib-test</code>, <code>t-escape</code>, <code>testify</code>.</td></tr>
+          <tr><td><code>scenarios.specs</code></td><td>[string]</td><td><code>specs</code>, <code>openspec/specs</code></td><td><code>--specs</code></td><td>Spec files and directories <code>gotest scenarios</code> reads, relative to the module root.</td></tr>
         </tbody>
       </table>
       <div class="code-block">
@@ -503,6 +523,7 @@ lint:
           <tr><td><code>FailFast</code></td><td>false</td><td>Stop the suite on first failure.</td></tr>
           <tr><td><code>Parallel</code></td><td>false</td><td>Run test methods concurrently.</td></tr>
           <tr><td><code>Exclusive</code></td><td>false</td><td>Schedule the suite's process strictly alone — after every non-exclusive suite has finished, one exclusive suite at a time. For wall-clock-sensitive or resource-contended suites.</td></tr>
+          <tr><td><code>ExclusiveGroup</code></td><td>""</td><td>Run the suite in a named group: the default group first, then each named group by name, never two at once; a group's suites run in parallel, its <code>Exclusive</code> suites after them. A string literal or string constant.</td></tr>
         </tbody>
       </table>
 
@@ -529,7 +550,7 @@ lint:
       </table>
 
       <div class="callout">
-        The returned config is used as-is: a zero (or omitted) duration means <em>no deadline</em>, not "keep the default." To inherit defaults and override individual fields, start from a preset: <code>cfg := gotest.DefaultSuiteConfig(); cfg.Parallel = true; return cfg</code>.
+        A duration the returned config leaves at zero (omitted or explicit) gets the default, as if the marker were absent; <code>gotest.NoDeadline</code> disables a deadline. Booleans, <code>Retries</code> and <code>RetryDelay</code> are used as written, so <code>gotest.SuiteConfig{Parallel: true}</code> runs in parallel with the 30s defaults.
       </div>
     </section>
 
@@ -541,9 +562,9 @@ lint:
       <h3>How it's calculated</h3>
       <p>The Go compiler instruments code into basic blocks. Each block records how many statements it contains and how many times it was executed. Coverage at any scope — file, directory, workspace — is:</p>
 
-      <div class="diagram">covered = statements in blocks executed at least once
+      <pre class="diagram" tabindex="0">covered = statements in blocks executed at least once
 total   = all instrumented statements
-percentage = covered / total</div>
+percentage = covered / total</pre>
 
       <p>A directory's percentage is the weighted sum of its children, weighted by statement count. This means a parent's number is always derivable from its children — no rounding surprises, no averaging artifacts.</p>
 
@@ -555,10 +576,107 @@ percentage = covered / total</div>
       </div>
     </section>
 
-    <!-- 8. CLI Reference -->
+    <!-- 8. Benchmarking -->
+    <section class="ref-section" id="benchmarking">
+      <h2>Benchmarking</h2>
+      <p class="lead">Benchmarks are suite methods. A baseline is a file. A gate is a number.</p>
+
+      <h3>Writing benchmarks</h3>
+      <p>A <code>Benchmark</code>-prefixed method on any suite takes a <code>*gotest.B</code>. The suite's fixtures and lifecycle hooks apply as they do to tests, so setup happens where it always does — outside the measured loop.</p>
+      <div class="code-block">
+        <pre><span class="kw">func</span> (s *<span class="tp">CacheTestSuite</span>) <span class="fn">BenchmarkGetHit</span>(b *gotest.B) {
+    key := s.Corpus.Keys[0]        <span class="cm">// read fixture state above the loop</span>
+    <span class="kw">for</span> b.Loop() {
+        s.cache.Get(key)
+    }
+}</pre>
+      </div>
+      <div class="callout">
+        Reading fixture-backed state <em>inside</em> <code>b.Loop()</code> times the fixture, not the code under test. The <code>bench-fixture-io</code> lint rule flags it.
+      </div>
+
+      <h3>Running them</h3>
+      <table class="ref-table">
+        <thead><tr><th>Command</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td><code>gotest bench ./...</code></td><td>Run every suite's generated <code>Benchmark&lt;SuiteName&gt;</code> wrapper, one suite at a time.</td></tr>
+          <tr><td><code>gotest bench --spec ./...</code></td><td>Render the results as a spec tree instead of raw benchmark lines.</td></tr>
+          <tr><td><code>-bench='^BenchmarkCacheTestSuite$/^BenchmarkGetHit$'</code></td><td>Scope to one method: the wrapper runs each method under <code>b.Run</code> with its own name.</td></tr>
+          <tr><td><code>-benchtime=100x</code>, <code>-count=3</code></td><td>Standard <code>go test</code> flags, forwarded unchanged.</td></tr>
+        </tbody>
+      </table>
+      <div class="callout">
+        Benchmark suites dispatch serially, one at a time: concurrent benchmarks measure each other. <code>-test.benchmem</code> is on by default, so every line carries <code>B/op</code> and <code>allocs/op</code>.
+      </div>
+
+      <h3>Baselines, deltas, and the gate</h3>
+      <table class="ref-table">
+        <thead><tr><th>Flag</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td><code>--save=&lt;path&gt;</code></td><td>Write this run's results as a JSON baseline. Bare <code>--save=</code> uses <code>bench.baseline</code> from <code>.gotest.yml</code>.</td></tr>
+          <tr><td><code>--against=&lt;path&gt;</code></td><td>Compare this run to a saved baseline and print a delta table. Defaults to <code>bench.baseline</code>.</td></tr>
+          <tr><td><code>--gate=&lt;pct&gt;</code></td><td>Exit 1 when the worst significant regression exceeds <code>pct</code> percent. Needs a comparison; defaults to <code>bench.gate</code>, where <code>0</code> disables.</td></tr>
+          <tr><td><code>--json</code></td><td>One versioned JSON document: the run's results, every delta when a comparison ran, and the gate verdict when a gate is active. For tooling, including the editor.</td></tr>
+        </tbody>
+      </table>
+      <p>In <code>.gotest.yml</code>, <code>bench.baseline</code> and <code>bench.gate</code> set the defaults, so CI and a laptop agree on what a regression is without repeating flags.</p>
+      <div class="callout">
+        A baseline records the <code>goos</code>, <code>goarch</code> and Go version that produced it. Compare against one recorded elsewhere and <code>--against</code> says so on stderr — <code>WARN: baseline was recorded in a different environment</code>, naming each field — while <code>--json</code> carries the same under <code>envMismatch</code>. The comparison still runs and the exit code is unchanged: across machine classes the deltas measure the machines too, and only you know whether two runners are alike enough for that to matter.
+      </div>
+    </section>
+
+    <!-- 9. Fuzzing -->
+    <section class="ref-section" id="fuzzing">
+      <h2>Fuzzing</h2>
+      <p class="lead">Fuzz targets are suite methods, and their inputs are Go types — including structs the engine cannot take.</p>
+
+      <h3>Writing a fuzz target</h3>
+      <p>A <code>Fuzz</code>-prefixed method takes a <code>*gotest.F</code>. Seeds go in with <code>f.Add</code>, the property goes in <code>f.Fuzz</code>, and the generator emits one <code>Fuzz&lt;SuiteName&gt;_&lt;MethodName&gt;</code> wrapper per method.</p>
+      <div class="code-block">
+        <pre><span class="kw">func</span> (s *<span class="tp">FrameCodecTestSuite</span>) <span class="fn">FuzzFrameRoundTrip</span>(f *gotest.F) {
+    f.Add(<span class="tp">Frame</span>{Version: 1, Topic: <span class="st">"orders.created"</span>, Payload: []<span class="tp">byte</span>(<span class="st">`{"id":1}`</span>)})
+    f.Fuzz(<span class="kw">func</span>(t *gotest.T, in <span class="tp">Frame</span>) {
+        out, err := Decode(Encode(in))
+        gotest.NoError(t, err)
+        gotest.Equal(t, in, out)   <span class="cm">// property: round trip</span>
+    })
+}</pre>
+      </div>
+
+      <h3>Struct inputs</h3>
+      <p>Go's fuzzing engine accepts fifteen types, none of them a struct. gotest fans a struct into one engine argument per leaf field at generation time and reassembles the value before each execution. Two consequences follow: a type the fan cannot express is refused when you generate, not hours into a session, and a seed stays an ordinary Go literal instead of a byte blob.</p>
+
+      <h3>Sessions</h3>
+      <table class="ref-table">
+        <thead><tr><th>Flag</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td><code>--for=&lt;dur&gt;</code></td><td>Wall-clock budget for the whole session (default 1m), split across targets — never less than 10s each. <code>--for=0</code> fuzzes until interrupted.</td></tr>
+          <tr><td><code>--jobs=&lt;n&gt;</code></td><td>Concurrent targets (default <code>max(1, GOMAXPROCS/2)</code>). Each target is its own <code>go test -fuzz</code> process.</td></tr>
+          <tr><td><code>--target=&lt;Fuzz...&gt;</code></td><td>Fuzz one target by wrapper name; an unmatched name lists what exists.</td></tr>
+          <tr><td><code>--no-harvest</code></td><td>Skip mining table-test literals into seeds for this run (<code>fuzz.harvest</code> in <code>.gotest.yml</code>).</td></tr>
+        </tbody>
+      </table>
+      <p>Exit codes: <code>0</code> when the budget ran out with nothing found, <code>1</code> for a finding — a failing target or a new crasher file — and <code>2</code> when the session could not run as asked.</p>
+      <div class="callout">
+        Seeds replay without this command: every <code>f.Add</code> seed and every corpus entry under <code>testdata/fuzz/</code> runs as an ordinary subtest of a plain <code>gotest</code> run. <code>gotest fuzz</code> is how you spend time looking for new inputs.
+      </div>
+
+      <h3>Crashers</h3>
+      <table class="ref-table">
+        <thead><tr><th>Command</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td><code>gotest fuzz triage ./...</code></td><td>Re-run every corpus entry, printing its decoded input and the failure cause, or <code>status: no longer failing</code>. Exits 1 while any crasher still fails.</td></tr>
+          <tr><td><code>gotest fuzz promote ./...</code></td><td>Splice each crasher into its method as a permanent <code>f.Add(...)</code> seed, after the last existing seed, and delete the corpus file.</td></tr>
+        </tbody>
+      </table>
+      <p>A crasher whose method cannot be located with confidence is left in place with a warning; promote never partially edits source.</p>
+    </section>
+
+    <!-- 10. CLI Reference -->
     <section class="ref-section" id="cli">
       <h2>CLI Reference</h2>
-      <p class="lead">One command, multiple modes. All <code>go test</code> flags pass through unchanged.</p>
+      <p class="lead">One command, multiple modes. The <code>go test</code> flags keep their meaning; the few that would break what gotest does are refused with the reason.</p>
+      <p>gotest has no result cache. Every run executes every suite it selects; it never prints <code>(cached)</code>.</p>
 
       <h3>Commands</h3>
       <table class="ref-table">
@@ -569,12 +687,19 @@ percentage = covered / total</div>
           <tr><td><code>gotest spec ./...</code></td><td>Run tests and render the behavioral specification. With <code>--static</code>, render it from source without running.</td></tr>
           <tr><td><code>gotest discover ./...</code></td><td>Discover test suites and output JSON (feeds editor integrations).</td></tr>
           <tr><td><code>gotest summary ./...</code></td><td>Failure-focused summary for CI. Shows only failing tests with assertion output.</td></tr>
+          <tr><td><code>gotest bench ./...</code></td><td>Run <code>Benchmark*</code> suite methods serially; <code>--save</code>, <code>--against</code> and <code>--gate</code> keep and compare baselines.</td></tr>
+          <tr><td><code>gotest fuzz ./...</code></td><td>Search for new failing inputs with <code>Fuzz*</code> suite methods for a time budget (<code>--for</code>); <code>fuzz triage</code> and <code>fuzz promote</code> handle what it finds.</td></tr>
           <tr><td><code>gotest lint ./...</code></td><td>Static analysis for test suites — see <a href="#linter">Linter</a>.</td></tr>
+          <tr><td><code>gotest audit --base=&lt;ref&gt;</code></td><td>Compare the suites a change declares with its base, read from source: behaviors added, removed, reworded, moved and changed, and every finding that the estate got weaker; <code>--record</code> writes a tree&#39;s record for a later comparison.</td></tr>
+          <tr><td><code>gotest scenarios</code></td><td>Bind the scenarios of OpenSpec spec files to the suites&#39; <code>When</code> and <code>It</code> labels by text, read from source; <code>--input</code> or <code>--verify</code> judges each bound scenario verified, failing, not-run or vacuous.</td></tr>
+          <tr><td><code>gotest runs</code></td><td>List the working directory&#39;s kept run records, newest first, each with how many of its packages are still current against the working tree; <code>--import</code> keeps a saved stream&#39;s run among them.</td></tr>
           <tr><td><code>gotest scaffold ./pkg/user.Svc</code></td><td>Generate a suite skeleton from any Go type.</td></tr>
           <tr><td><code>gotest migrate ./...</code></td><td>Convert testify/suite tests automatically.</td></tr>
           <tr><td><code>gotest generate ./...</code></td><td>Generate suite files without running tests.</td></tr>
           <tr><td><code>gotest clean ./...</code></td><td>Remove orphaned generated files.</td></tr>
           <tr><td><code>gotest refactor toggle-focus &lt;file&gt; &lt;id&gt;</code></td><td>Toggle <code>F_</code>/<code>X_</code> prefixes programmatically.</td></tr>
+          <tr><td><code>gotest skill install</code></td><td>Install the coding-agent skill shipped with this version (v1.35.0+); <code>--dir</code> picks the skills directory.</td></tr>
+          <tr><td><code>gotest hook &lt;event&gt;</code></td><td>Answer a coding agent&#39;s hook event read on stdin: lint findings after test files are edited, by a file edit or a Codex patch (<code>post-edit</code>), the gotest command before a <code>go test</code> that would skip the suites (<code>pre-shell</code>), and at the end of a turn the weakenings <code>gotest audit</code> finds, once each (<code>stop</code>). The plugin wires it for Claude Code and Codex.</td></tr>
           <tr><td><code>gotest prepare ./...</code></td><td>Start shared fixtures for debugging; blocks until SIGTERM.</td></tr>
           <tr><td><code>gotest version</code></td><td>Print version information.</td></tr>
           <tr><td><code>gotest help [subcommand]</code></td><td>General or subcommand-specific help.</td></tr>
@@ -585,68 +710,130 @@ percentage = covered / total</div>
       <table class="ref-table">
         <thead><tr><th>Flag</th><th>Effect</th></tr></thead>
         <tbody>
-          <tr><td><code>--ci</code></td><td>CI mode: fail on focus prefixes, snapshot read-only. Auto-detected from <code>CI</code> env var; opt out with <code>GOTEST_CI=0</code>.</td></tr>
-          <tr><td><code>--spec</code></td><td>Append spec summary after normal test output.</td></tr>
-          <tr><td><code>--update-snapshots</code></td><td>Regenerate all snapshot files.</td></tr>
-          <tr><td><code>--no-cache</code></td><td>Disable overlay cache, force fresh generation.</td></tr>
-          <tr><td><code>--min=&lt;pct&gt;</code></td><td>Fail if coverage falls below threshold.</td></tr>
-          <tr><td><code>--format=&lt;fmt&gt;</code></td><td>Output format for <code>spec</code> command: <code>md</code> (Markdown) or <code>json</code> (structured JSON).</td></tr>
+          <tr><td><code>--debug</code></td><td>Keep the run&#39;s work dir, overlay included, and print where it is; a later run removes it after 7 days. The test binaries keep their debug information, and a test run ends with one stderr line of the time each phase took (discover, generate, compile, run, report, total); compile overlaps run, so its span is counted inside run&#39;s.</td></tr>
+          <tr><td><code>--ci</code></td><td>CI mode: fail on <code>F_</code> prefixes and on a test that passed without an assertion, snapshot read-only; on by itself where <code>CI</code> is set, opt out with <code>GOTEST_CI=0</code>.</td></tr>
+          <tr><td><code>--no-cache</code></td><td>Bypass the test binary cache and link afresh (generation is not cached).</td></tr>
+          <tr><td><code>--spec</code></td><td>Render the spec view instead of the default output (default and watch modes).</td></tr>
+          <tr><td><code>--update-snapshots</code></td><td>Regenerate snapshot files.</td></tr>
+          <tr><td><code>--format=&lt;fmt&gt;</code></td><td>Output format for <code>spec</code>/<code>summary</code> (terminal, md/markdown, json); <code>summary --input</code> also writes <code>intoto-test-result</code>, the in-toto test-result predicate of the saved run.</td></tr>
           <tr><td><code>--output=&lt;path&gt;</code></td><td>Write formatted output to file.</td></tr>
-          <tr><td><code>--no-color</code></td><td>Strip ANSI codes from output.</td></tr>
-          <tr><td><code>--debug</code></td><td>Preserve overlays after the run for inspection.</td></tr>
-          <tr><td><code>--setup-timeout=&lt;dur&gt;</code></td><td>Total budget for all shared fixture setup (default: 2m, <code>0</code> to disable).</td></tr>
-          <tr><td><code>--timeout=&lt;dur&gt;</code></td><td>Global pipeline deadline (default: 15m, <code>0</code> to disable).</td></tr>
-          <tr><td><code>--parallel=&lt;n&gt;</code></td><td>Total concurrent test method budget (default: 2×GOMAXPROCS, auto-halved for <code>-race</code>/<code>-msan</code>/<code>-asan</code>).</td></tr>
-          <tr><td><code>--compile-parallel=&lt;n&gt;</code></td><td>Concurrent compilation processes (default: NumCPU, auto-halved for <code>-race</code>/<code>-msan</code>/<code>-asan</code>).</td></tr>
-          <tr><td><code>--static</code></td><td>Read the specification from source without running the suites; nodes carry no verdict (<code>spec</code> command).</td></tr>
-          <tr><td><code>--render-only</code></td><td>With <code>--input</code>, exit 0 on a failing stream: report whether rendering succeeded, not the test verdict.</td></tr>
-          <tr><td><code>--debounce=&lt;dur&gt;</code></td><td>Watch mode debounce interval (default 200ms).</td></tr>
-          <tr><td><code>--input=&lt;path&gt;</code></td><td>Read test output from file instead of running tests (<code>spec</code>, <code>summary</code>).</td></tr>
-          <tr><td><code>--github</code></td><td>GitHub CI mode: emit <code>::error</code> annotations and write step summary (<code>summary</code> command). Auto-detected via <code>$GITHUB_ACTIONS</code>.</td></tr>
-          <tr><td><code>--coverage=&lt;file&gt;</code></td><td>Include coverage from profile in summary output (<code>summary</code> command).</td></tr>
-          <tr><td><code>--badge=&lt;file&gt;</code></td><td>Write a self-contained coverage badge SVG; enables <code>-coverprofile</code> when nothing else does (<code>summary</code> command).</td></tr>
+          <tr><td><code>--no-color</code></td><td>Strip ANSI codes from terminal output.</td></tr>
+          <tr><td><code>--min=&lt;pct&gt;</code></td><td>Fail if coverage is below threshold (enables <code>-coverprofile</code>).</td></tr>
+          <tr><td><code>--setup-timeout=&lt;dur&gt;</code></td><td>Flat budget for shared fixture setup (default: the fixtures&#39; declared budgets, 30s until the first reports; 0 disables).</td></tr>
+          <tr><td><code>--timeout=&lt;dur&gt;</code></td><td>Global pipeline deadline (default: 15m; 0 disables); refused by <code>fuzz</code>, whose deadline follows <code>--for</code>.</td></tr>
+          <tr><td><code>--debounce=&lt;dur&gt;</code></td><td>Debounce interval for watch mode (default 200ms).</td></tr>
+          <tr><td><code>--parallel=&lt;n&gt;</code></td><td>Total concurrent test method budget (default: 2×GOMAXPROCS, auto-halved for -race/-msan/-asan).</td></tr>
+          <tr><td><code>--compile-parallel=&lt;n&gt;</code></td><td>Concurrent compilation processes (default: NumCPU, auto-halved for -race/-msan/-asan).</td></tr>
+          <tr><td><code>--group=&lt;name&gt;</code></td><td>Run only the suites of this <code>ExclusiveGroup</code> (repeatable; default runs, <code>spec</code>, <code>summary</code>); a name no suite declares exits 2 before any build.</td></tr>
+          <tr><td><code>--skip-group=&lt;name&gt;</code></td><td>Leave the suites of this <code>ExclusiveGroup</code> out (repeatable).</td></tr>
+          <tr><td><code>--agent</code></td><td>Print a text run for a coding agent: what failed, whole, then the verdict as the last line of stdout; on by itself under a detected agent (<code>AI_AGENT</code>, Claude Code, Codex), off with <code>--agent=false</code> or <code>GOTEST_AGENT=0</code>.</td></tr>
+          <tr><td><code>--failed</code></td><td>Rerun only what the last run in the working directory failed, read from the record each run leaves in the cache; taken by runs, <code>-json</code>, <code>spec</code> and <code>summary</code>.</td></tr>
+          <tr><td><code>--changed</code></td><td>Run only the packages whose input hash differs from the one the last run here recorded, or that it failed or ran narrowed, or whose tests read a variable or a file in the module that changed since, or start a program; a pass kept for the same source in any checkout counts, unless a later run of it failed. The closing line says how many were left out. Taken by runs, <code>-json</code>, <code>spec</code> and <code>summary</code>.</td></tr>
+          <tr><td><code>--input=&lt;path&gt;</code></td><td>Replay a saved <code>go test -json</code> stream in <code>spec</code>/<code>summary</code> (<code>-</code> reads stdin); exit 2 when it holds no test events, a package or failed build has no verdict, or a package failed to build.</td></tr>
+          <tr><td><code>--events-file=&lt;path&gt;</code></td><td>With <code>-json</code>, or in <code>summary</code>, also write the run&#39;s <code>go test -json</code> event stream to the file as <code>-json</code> prints it (a suite&#39;s events when its process ends, or as it writes them under <code>--live</code>), making its directories and replacing a file there; <code>summary --input</code> reads it back; a text run refuses it, and an unwritable path exits 2 before anything is built.</td></tr>
+          <tr><td><code>--live</code></td><td>With <code>-json</code>, write each suite process&#39;s events as it writes them instead of when it ends: each suite&#39;s in order, none between suites, a package&#39;s verdict after its last suite; <code>GOTEST_LIVE=1</code> does the same; a text run refuses it.</td></tr>
+          <tr><td><code>--control=stdin</code></td><td>Read <code>stop</code> and <code>force</code> lines on standard input, a first and a second interrupt, counted with the signals, the input&#39;s end a stop when none is under way; taken by every command that stops on an interrupt, and without it standard input is never read.</td></tr>
+          <tr><td><code>--github</code></td><td>Emit GitHub annotations and step summary (auto-enabled in GitHub Actions).</td></tr>
+          <tr><td><code>--coverage=&lt;path&gt;</code></td><td>Coverage profile path for the <code>summary</code> subcommand; for <code>audit</code>, the profile the unproven lines are read from.</td></tr>
+          <tr><td><code>--badge=&lt;path&gt;</code></td><td>Write a self-contained coverage badge SVG (<code>summary</code>); adds <code>-coverprofile</code> when neither the caller nor <code>--min</code> did.</td></tr>
+          <tr><td><code>--render-only</code></td><td>With <code>--input</code>, exit 0 on a failing or incomplete stream: the code reports whether rendering succeeded, not whether the tests passed.</td></tr>
+          <tr><td><code>--check-fresh</code></td><td>With <code>--input</code>, check the source and local reuse of each package verdict (<code>spec</code>, <code>summary</code>). Mark a scenario stale when its package changed since the run (<code>scenarios</code>).</td></tr>
+          <tr><td><code>--import=&lt;file&gt;</code></td><td>Keep the run a saved <code>-json</code> stream holds among the working directory&#39;s run records (<code>runs</code>).</td></tr>
+          <tr><td><code>--stamp</code></td><td>With <code>--input</code>, write the stream back with each test event placed as <code>gotest -json</code> places it, instead of rendering it (<code>spec</code>).</td></tr>
+          <tr><td><code>--static</code></td><td>Render the specification from source without running the suites (<code>spec</code>); nodes carry no verdict, and methods whose behaviors depend on runtime values are reported as incomplete on stderr.</td></tr>
+          <tr><td><code>--declared</code></td><td>Lay the run&#39;s verdicts, or with <code>--input</code> a saved stream&#39;s, over the specification the packages&#39; source declares (<code>spec</code>).</td></tr>
+          <tr><td><code>--hide=&lt;statuses&gt;</code></td><td>Leave out of the <code>spec</code> rendering the rows whose status is one of <code>pass</code>, <code>fail</code>, <code>skip</code>, <code>none</code>, without changing what is counted.</td></tr>
+          <tr><td><code>--match=&lt;text&gt;</code></td><td>Keep of the <code>spec</code> rendering the behaviors whose label holds the text, and their groups; counts are those of what is kept.</td></tr>
+          <tr><td><code>--only=&lt;import path&gt;[:&lt;i&gt;.&lt;j&gt;…]</code></td><td>Keep of the <code>spec</code> rendering one package, or the node at that position among the shown children, with what is under it; counts are those of what is kept.</td></tr>
+          <tr><td><code>--bench</code></td><td>Benchmark mode for <code>watch</code>: re-run benchmarks on change with ns/op deltas.</td></tr>
+          <tr><td><code>--save=&lt;path&gt;</code></td><td>Save a benchmark run as a JSON baseline (<code>bench</code>; a bare <code>--save=</code> uses <code>bench.baseline</code> from <code>.gotest.yml</code>, and saving to the configured baseline promotes the run without comparing it).</td></tr>
+          <tr><td><code>--against=&lt;path&gt;</code></td><td>Compare a benchmark run against a saved baseline and print the delta table (<code>bench</code>; defaults to <code>bench.baseline</code>); a baseline from another machine or Go version warns and still compares.</td></tr>
+          <tr><td><code>--gate=&lt;pct&gt;</code></td><td>Fail (exit 1) if the worst significant benchmark regression exceeds the threshold (<code>bench</code>); needs <code>-count=4</code> or more.</td></tr>
+          <tr><td><code>--json</code></td><td>Emit one versioned JSON report to stdout instead of human output (<code>bench</code>; for tooling); print the version as one JSON document (<code>version</code>).</td></tr>
+          <tr><td><code>--for=&lt;dur&gt;</code></td><td>Approximate wall-clock fuzz budget for the session, split across targets (<code>fuzz</code>; default 1m or half of a shorter <code>--timeout</code>; <code>0</code> removes the budget).</td></tr>
+          <tr><td><code>--target=&lt;name&gt;</code></td><td>Fuzz exactly one generated wrapper by name; an unmatched name lists the available ones (<code>fuzz</code>).</td></tr>
+          <tr><td><code>--jobs=&lt;n&gt;</code></td><td>Max concurrent fuzz targets (<code>fuzz</code>; default: max(1, GOMAXPROCS/2)).</td></tr>
+          <tr><td><code>--no-harvest</code></td><td>Disable table-test seed harvesting for this run.</td></tr>
+          <tr><td><code>--fuzz</code></td><td>Generate fuzz round-trip skeletons (<code>scaffold</code>).</td></tr>
+          <tr><td><code>--dry-run</code></td><td>Print the unified diff of every edit instead of writing it (<code>migrate</code>).</td></tr>
+          <tr><td><code>--dir=&lt;skills-dir&gt;</code></td><td>Skills directory to install into, default <code>.agents/skills</code> (<code>skill install</code>).</td></tr>
+          <tr><td><code>--cache</code></td><td>Remove every cached test binary no run is using, and every base tree no audit is using (<code>clean</code>).</td></tr>
+          <tr><td><code>--record</code></td><td>Write the record of the tree as JSON instead of comparing (<code>audit</code>).</td></tr>
+          <tr><td><code>--base=&lt;ref&gt;</code></td><td>Record the commit the ref names, exported by git outside the checkout, as the base (<code>audit</code>).</td></tr>
+          <tr><td><code>--base-record=&lt;file&gt;</code></td><td>The base of the comparison, a record <code>--record</code> wrote (<code>audit</code>).</td></tr>
+          <tr><td><code>--head-record=&lt;file&gt;</code></td><td>The head of the comparison, a record <code>--record</code> wrote; default the working tree (<code>audit</code>).</td></tr>
+          <tr><td><code>--fail-on=&lt;classes&gt;</code></td><td>Exit 1 when the audit lists a finding of one of the comma-separated classes, <code>all</code> for every weakening, <code>proof</code> for every proof class (<code>audit</code>).</td></tr>
+          <tr><td><code>--evidence=&lt;stream&gt;</code></td><td>A saved <code>-json</code> stream of a run of the head, repeatable: each changed behavior's verdict, current or stale (<code>audit</code>).</td></tr>
+          <tr><td><code>--base-evidence=&lt;stream&gt;</code></td><td>Pair one saved base run with a matching head run to compare cases and assertion counts. Repeatable for assertion evidence (<code>audit</code>).</td></tr>
+          <tr><td><code>--run</code></td><td>Run the packages of the changed behaviors, with coverage of the changed production packages, a binary built with <code>go build -cover</code> that a test starts included, and take the run as current evidence (<code>audit</code>).</td></tr>
+          <tr><td><code>--mutate</code></td><td>Experimental. Run as <code>--run</code> does, then judge the mutants of the changed lines by the suites that executed each, within <code>--mutate-budget</code> (<code>audit</code>).</td></tr>
+          <tr><td><code>--mutate-budget=&lt;d&gt;</code></td><td>The time the mutants of <code>audit --mutate</code> may take, three minutes by default.</td></tr>
+          <tr><td><code>--mutate-strings</code></td><td>Mutate string literals too (<code>audit --mutate</code>).</td></tr>
+          <tr><td><code>--diff=&lt;file|-&gt;</code></td><td>The changed lines the unproven ones are read from, as a unified diff, where <code>--base</code> does not give them (<code>audit</code>).</td></tr>
+          <tr><td><code>--specs=&lt;paths&gt;</code></td><td>Spec files and directories to read instead of <code>specs/</code> and <code>openspec/specs/</code> (<code>scenarios</code>).</td></tr>
+          <tr><td><code>--verify</code></td><td>Run the packages that hold a bound <code>It</code> and judge the scenarios by that run (<code>scenarios</code>).</td></tr>
+          <tr><td><code>--unstated</code></td><td>Also list the <code>It</code>s under bound <code>When</code>s that no clause states (<code>scenarios</code>).</td></tr>
         </tbody>
       </table>
 
       <div class="callout">
-        Standard <code>go test</code> flags work unchanged: <code>-v</code>, <code>-race</code>, <code>-cover</code>, <code>-count</code>, <code>-run</code>, <code>-json</code>, <code>-short</code>, <code>-timeout</code>.
+        Standard <code>go test</code> flags keep their meaning: <code>-v</code>, <code>-race</code>, <code>-cover</code>, <code>-count</code>, <code>-run</code>, <code>-skip</code>, <code>-list</code>, <code>-json</code>, <code>-short</code>, <code>-timeout</code>. <code>-o</code>, <code>-c</code>, <code>-n</code>, <code>-overlay</code> and <code>-fuzz</code> exit <code>2</code> with the reason, since gotest builds the binaries itself and fuzzes through <code>gotest fuzz</code>, and so does a profile flag such as <code>-cpuprofile</code> on a run that starts more than one suite process. <code>-run</code> reaches each suite process narrowed to that suite, so <code>-run '^TestMySuite$'</code> replays none of its fuzz seeds.
+        Every matched package ends in a verdict, as with <code>go test</code>, printed in package order: one gotest runs nothing in reports <code>[no test files]</code>, <code>[no suites]</code> (stdlib tests only, standard library packages too) or <code>0.000s [no tests to run]</code> (benchmarks only, every suite excluded with <code>X_</code>, or <code>-run</code> deselected every suite), in text and in <code>-json</code>, where each package opens with one <code>start</code> event as in <code>go test -json</code>.
+        Patterns that match no package at all verified nothing: every run mode exits <code>2</code> with <code>FAIL: "&lt;pattern&gt;" matched no packages</code> on stderr. A pattern that matches nothing beside others that did only warns, as with <code>go test</code>. <code>generate</code> and <code>discover</code>, which verify nothing, only warn and exit <code>0</code>. An empty pattern (<code>""</code>) is the current directory, as with <code>go test</code>. gotest takes packages, not files: a <code>.go</code> file argument exits <code>2</code> and names it.
       </div>
     </section>
 
-    <!-- 9. Linter -->
+    <!-- 11. Linter -->
     <section class="ref-section" id="linter">
       <h2>Linter</h2>
-      <p class="lead">Twenty-one rules in three tiers. A rule's tier determines how it may be suppressed.</p>
+      <p class="lead">Thirty-five rules in three tiers. A rule's tier determines how it may be suppressed.</p>
 
       <h3>Integrity rules</h3>
       <p>Violations can make test outcomes unreliable or leak resources. These rules can only be suppressed per line — never project-wide.</p>
       <table class="ref-table">
         <thead><tr><th>Rule</th><th>Detects</th></tr></thead>
         <tbody>
-          <tr><td><code>focus</code></td><td>Committed <code>F_</code> prefixes on suites or methods.</td></tr>
+          <tr><td><code>focus</code></td><td>Committed <code>F_</code> prefixes on suites or on Test, Benchmark and Fuzz methods.</td></tr>
           <tr><td><code>receiver</code></td><td>Suite methods with value receivers instead of pointer receivers.</td></tr>
           <tr><td><code>lifecycle-typo</code></td><td>Method names one typo away from a lifecycle hook (<code>BeforAll</code>, <code>AfterEeach</code>).</td></tr>
           <tr><td><code>lifecycle-pair</code></td><td><code>BeforeAll</code> without <code>AfterAll</code> — resources may leak.</td></tr>
           <tr><td><code>x-lifecycle</code></td><td><code>X_</code> prefix on a lifecycle hook — a no-op.</td></tr>
           <tr><td><code>test-signature</code></td><td>Test methods not accepting <code>*gotest.T</code> (or <code>*testing.T</code>).</td></tr>
-          <tr><td><code>suite-lifecycle</code></td><td><code>Cleanup</code>/<code>Parallel</code>/<code>Run</code> via <code>t.T()</code> — they bypass the suite lifecycle.</td></tr>
+          <tr><td><code>suite-lifecycle</code></td><td><code>Cleanup</code>/<code>Parallel</code>/<code>Run</code> via <code>t.T()</code> and <code>Cleanup</code> via <code>b.B()</code> or <code>f.F()</code> — they bypass the suite lifecycle. <code>Run</code> is flagged in any function, since its subtests drop the suite's deadline.</td></tr>
           <tr><td><code>poll-scope</code></td><td>Assertions inside <code>Eventually</code>/<code>Consistently</code> callbacks using the outer <code>t</code> instead of <code>poll</code>.</td></tr>
           <tr><td><code>assertion-type-guard</code></td><td><code>Nil</code>/<code>Empty</code> on types their runtime guards would reject.</td></tr>
           <tr><td><code>shared-fixture-undeclared</code></td><td>Suite reads a shared fixture it never declared — window scheduling only starts declared fixtures, so the read may hit one that never started or is already released.</td></tr>
           <tr><td><code>generated-file</code></td><td>Generated overlay files present in source control.</td></tr>
+          <tr><td><code>bench-loop</code></td><td><code>Benchmark*</code> methods that neither touch <code>b.Loop()</code>/<code>b.N</code> nor hand <code>b</code> to a helper that does — nothing iterates, so the numbers lie.</td></tr>
+          <tr><td><code>fuzz-determinism</code></td><td>Fuzz targets reading <code>time.Now</code>, <code>math/rand</code> or <code>os.Getenv</code> — corpus replay and coverage guidance degrade.</td></tr>
+          <tr><td><code>generation-rejects</code></td><td>Every shape the generator rejects, at the place and with the message it gives — such a package does not run at all.</td></tr>
+          <tr><td><code>dropped-case</code></td><td>A <code>Test</code>, <code>Benchmark</code> or <code>Fuzz</code> method taking <code>*gotest.T</code>, <code>B</code> or <code>F</code> that no suite runs: on a type without the <code>TestSuite</code> suffix, named just <code>Test</code>, or on a generic suite no alias instantiates.</td></tr>
+          <tr><td><code>suite-declaration</code></td><td>A suite or fixture declared inside a <code>type ( … )</code> block — the fix gives it its own declaration, doc comment kept.</td></tr>
+          <tr><td><code>no-embedding</code></td><td>An embedded suite, fixture or type carrying a method gotest reads, or a suite-typed field — reported at the field with the alternative.</td></tr>
+          <tr><td><code>fixture-hook-call</code></td><td>A suite or fixture method calling a lifecycle hook of its own or of a fixture it holds — the harness calls it too, so it runs twice; a shared fixture's <code>BeforeAll</code> or <code>AfterAll</code> may call its own <code>Hydrate</code> or <code>Dehydrate</code>, which its process never runs.</td></tr>
+          <tr><td><code>nolint-reason</code></td><td>A <code>//nolint</code> comment that reaches a gotest rule — bare, <code>all</code> or naming one — with no reason after <code>//</code>; the comment cannot suppress this finding.</td></tr>
+          <tr><td><code>nolint-unknown</code></td><td>A <code>//nolint</code> id that names no gotest rule and no golangci-lint linter — it suppresses nothing, and the comment cannot suppress this finding.</td></tr>
+          <tr><td><code>fuzz-struct-corpus</code></td><td>On-disk corpus entries for a struct-typed fuzz target — bound to the field order; <code>gotest fuzz promote</code> turns them into typed seeds.</td></tr>
         </tbody>
       </table>
 
       <h3>Expressiveness rules</h3>
-      <p>The test is correct but its syntax can be improved. These rules can be suppressed per line or project-wide via <code>lint.skip</code>; <code>-fix</code> applies the safe rewrites.</p>
+      <p>The test is correct but its syntax can be improved. These rules can be suppressed per line or project-wide via <code>lint.skip</code>; <code>-fix</code> applies the safe rewrites in one run, overlapping ones included, then reports what it could not fix (exit 3 while findings remain); <code>-diff</code> prints exactly what <code>-fix</code> would write, as a unified diff with paths relative to the current directory, and writes nothing — <code>gotest lint -diff ./... | git apply</code> applies it (a file outside that directory needs <code>git apply --unsafe-paths</code>; a symlink is named by the file it leads to, which <code>-fix</code> writes).</p>
       <table class="ref-table">
         <thead><tr><th>Rule</th><th>Detects</th></tr></thead>
         <tbody>
           <tr><td><code>assertion-simplify</code></td><td>Simplifiable assertions: <code>True(t, a == b)</code> → <code>Equal</code>, <code>Len(t, x, 0)</code> → <code>Empty</code>, …</td></tr>
           <tr><td><code>assertion-redundant</code></td><td>An assertion made redundant by the next one on the same argument.</td></tr>
-          <tr><td><code>fail-guard</code></td><td><code>if cond { Fail/Fatal(...) }</code> guards — the assertion expresses the check directly.</td></tr>
-          <tr><td><code>t-escape</code></td><td>Unnecessary <code>t.T()</code> convenience escapes (<code>Errorf</code>, <code>Helper</code>, <code>Log</code>, <code>Fatal</code>, …).</td></tr>
+          <tr><td><code>fail-guard</code></td><td><code>if cond { Fail/Fatal(...) }</code> guards — the assertion expresses the check directly. On an <code>Each</code> row's <code>t</code> a guard that ends the method or chains conditions is left alone (<a href="https://github.com/mvrahden/go-test/blob/main/specs/lint/spec.md#requirement-failure-guards-on-an-each-row">Failure guards on an Each row</a>).</td></tr>
+          <tr><td><code>t-escape</code></td><td>Unnecessary <code>t.T()</code>, <code>b.B()</code> and <code>f.F()</code> convenience escapes (<code>Errorf</code>, <code>Helper</code>, <code>Log</code>, <code>Fatal</code>, …), and <code>t.T().Context()</code>/<code>t.T().Deadline()</code>, which drop the suite's <code>Timeout</code> — also inside <code>*testing.T</code> helpers handed <code>t.T()</code>. Through <code>b.B()</code> and <code>f.F()</code> it reports what <code>gotest.B</code> and <code>gotest.F</code> offer (<code>Loop</code>, <code>ReportAllocs</code>, <code>SetBytes</code>, <code>ReportMetric</code>, <code>Name</code>, <code>Add</code>, <code>Context</code>, <code>Errorf</code>, <code>FailNow</code>, <code>Skipf</code>), also inside <code>*testing.B</code> and <code>*testing.F</code> helpers handed the escape, and the no-fix set as through <code>t.T()</code>; <code>Setenv</code>, <code>TempDir</code> and <code>Run</code> are not flagged through <code>b.B()</code>.</td></tr>
+          <tr><td><code>config-no-deadline</code></td><td>A literal negative duration on <code>SuiteConfig.Timeout</code>/<code>SetupTimeout</code> or <code>FixtureConfig.Timeout</code> — every negative disables the deadline; the fix spells it <code>gotest.NoDeadline</code>.</td></tr>
           <tr><td><code>behavior-wording</code></td><td><code>When("when …")</code> or <code>It("it …")</code> — the spec renders the connective and the ✓ glyph plays "it"; the fix drops the word.</td></tr>
+          <tr><td><code>bench-fixture-io</code></td><td>Fixture-backed reads inside the measured loop — times the fixture, not the code.</td></tr>
+          <tr><td><code>bench-wait</code></td><td><code>time.Sleep</code>/<code>Eventually</code>/<code>Consistently</code> inside the measured loop — times the wait.</td></tr>
+          <tr><td><code>fuzz-no-oracle</code></td><td>Fuzz callbacks that assert nothing — only panics are caught.</td></tr>
+          <tr><td><code>fuzz-seed</code></td><td>Fuzz targets with no <code>f.Add</code> seed — exploration starts blind.</td></tr>
+          <tr><td><code>fuzz-hook-io</code></td><td>IO in <code>BeforeEach</code>/<code>AfterEach</code> of a fuzzing suite — the hooks replay around every execution.</td></tr>
+          <tr><td><code>fuzz-raw-seed</code></td><td>Raw <code>[]byte</code> seeds on a position that does not take <code>[]byte</code> — write a typed literal.</td></tr>
         </tbody>
       </table>
 
@@ -661,25 +848,26 @@ percentage = covered / total</div>
       </table>
 
       <h3>Suppression</h3>
-      <p>Silence a single diagnostic with <code>//nolint:&lt;rule&gt;</code> on its line or in the comment block directly above it; on the <code>package</code> line it applies file-wide. Non-integrity rules can also be disabled per run (<code>-skip-&lt;rule&gt;</code>) or project-wide (<code>.gotest.yml</code> → <code>lint.skip</code>).</p>
+      <p>Silence a single diagnostic with <code>//nolint:&lt;rule&gt; // &lt;reason&gt;</code> on its line or in a comment block of its own ending on the line directly above it; on the <code>package</code> line it applies file-wide. A bare <code>//nolint</code> or <code>//nolint:all</code> silences every rule there. Each gives its reason after <code>//</code>, or <code>nolint-reason</code> reports it. <code>gotest lint -suppressions</code> prints every such comment as one JSON document instead of the findings: its module, file from the module root, line, column, rules, reason and whether it suppressed a finding in the run. Non-integrity rules can also be disabled per run (<code>-skip-&lt;rule&gt;</code>) or project-wide (<code>.gotest.yml</code> → <code>lint.skip</code>).</p>
 
       <h3>Exit codes</h3>
       <table class="ref-table">
         <thead><tr><th>Code</th><th>Meaning</th></tr></thead>
         <tbody>
-          <tr><td><code>0</code></td><td>No findings.</td></tr>
-          <tr><td><code>1</code></td><td>One or more target packages do not compile — they could not be analyzed, so the run fails instead of passing silently.</td></tr>
+          <tr><td><code>0</code></td><td>No findings (with <code>-fix</code> or <code>-diff</code>: none left after fixing).</td></tr>
+          <tr><td><code>1</code></td><td>Nothing analyzable: one or more target packages do not compile — they could not be analyzed, so the run fails instead of passing silently; patterns that match no package, or name a directory or package that does not exist (a pattern matching nothing beside others that do only warns on stderr, as <code>go</code> does); fixed sources that no longer compile; or fixed files that could not be written (<code>-fix</code> writes them all or none; on a failure stderr names any that were).</td></tr>
           <tr><td><code>2</code></td><td>Usage or configuration error (e.g. an integrity rule in <code>lint.skip</code>).</td></tr>
-          <tr><td><code>3</code></td><td>Findings reported.</td></tr>
+          <tr><td><code>3</code></td><td>Findings reported (with <code>-fix</code> or <code>-diff</code>: the findings left after fixing).</td></tr>
+          <tr><td><code>130</code></td><td><code>-fix</code> or <code>-diff</code> stopped by a signal; nothing was written (once the fixed files are being written, they all are first).</td></tr>
         </tbody>
       </table>
 
       <div class="callout">
-        The linter is a standard <code>go/analysis</code> analyzer, built into the CLI as <code>gotest lint</code>. There is no golangci-lint plugin — run it as its own CI step alongside your existing linter. In GitHub Actions, <code>gotest lint</code> auto-detects the runner (<code>GITHUB_ACTIONS=true</code>, or explicitly via <code>--github</code>) and additionally emits inline PR annotations per finding plus a findings table in the step summary; exit codes and suppression are unchanged.
+        The linter is a standard <code>go/analysis</code> analyzer, built into the CLI as <code>gotest lint</code>, and <code>pkg/lint</code> exports it for other drivers: golangci-lint loads it as the module plugin <code>github.com/mvrahden/go-test/pkg/lint/golangci</code> at the gotest version your <code>go.mod</code> requires, and <code>go vet -vettool</code> runs it through a small <code>main</code>; the <code>pkg/lint</code> package documentation shows both. Each plain finding line ends with its rule in parentheses, the id <code>//nolint:&lt;rule&gt;</code> takes. In GitHub Actions, <code>gotest lint</code> auto-detects the runner (<code>GITHUB_ACTIONS=true</code>, or explicitly via <code>--github</code>) and additionally emits inline PR annotations per finding plus a findings table in the step summary; exit codes and suppression are unchanged.
       </div>
     </section>
 
-    <!-- 10. CI Integration -->
+    <!-- 12. CI Integration -->
     <section class="ref-section" id="ci-integration">
       <h2>CI Integration</h2>
       <p class="lead">Failure-focused summaries, inline PR annotations, and coverage reports — out of the box.</p>
@@ -693,7 +881,7 @@ Coverage: 82.4%</pre>
       </div>
       <div class="code-block">
         <div class="code-label">Failures show assertion output only</div>
-        <pre>3 of 147 tests failed
+        <pre>3 tests failed, 144 passed
 
 FAIL  pkg/foo TestValidateInput / empty string (12ms)
       foo_test.go:42: expected error, got nil
@@ -710,8 +898,8 @@ FAIL  pkg/bar TestProcessOrder / concurrent writes (1.2s)
       <p>The repository includes a composite action at <code>mvrahden/go-test@v1</code> that wraps <code>gotest summary --github</code>:</p>
       <div class="code-block">
         <div class="code-label">.github/workflows/test.yml</div>
-        <pre>- uses: actions/checkout@v4
-- uses: actions/setup-go@v5
+        <pre>- uses: actions/checkout@v7
+- uses: actions/setup-go@v7
   with:
     go-version-file: go.mod
 
@@ -735,6 +923,20 @@ FAIL  pkg/bar TestProcessOrder / concurrent writes (1.2s)
           <tr><td><code>go-test-flags</code></td><td><em>none</em></td><td>Additional go test flags (<code>-single-dash</code> style).</td></tr>
           <tr><td><code>badge</code></td><td><code>false</code></td><td>Render a coverage badge and publish it as <code>coverage.svg</code> to <code>badge-branch</code>, from the default branch only. Turns <code>coverage</code> on; needs <code>contents: write</code>.</td></tr>
           <tr><td><code>badge-branch</code></td><td><code>ci/badges</code></td><td>Branch the badge is published to; created automatically on first use.</td></tr>
+          <tr><td><code>bench</code></td><td><code>false</code></td><td>Run benchmarks after the tests (<code>gotest bench --spec --json</code>).</td></tr>
+          <tr><td><code>bench-baseline</code></td><td><em>none</em></td><td>Baseline JSON file to compare benchmarks against (<code>--against</code>).</td></tr>
+          <tr><td><code>bench-gate</code></td><td><em>none</em></td><td>Fail the run if a benchmark regresses by more than this percent (<code>--gate</code>).</td></tr>
+          <tr><td><code>bench-save</code></td><td><code>false</code></td><td>Save the benchmark run as a JSON baseline at this path (<code>--save</code>); an empty string saves to <code>bench.baseline</code> from <code>.gotest.yml</code>.</td></tr>
+          <tr><td><code>fuzz</code></td><td><code>false</code></td><td>Run a budgeted fuzz session after the tests (<code>gotest fuzz --for</code>); a new crasher fails the step.</td></tr>
+          <tr><td><code>fuzz-for</code></td><td><em>none</em></td><td>Approximate wall-clock budget for the fuzz session; empty uses the CLI's default of one minute.</td></tr>
+          <tr><td><code>fuzz-cache</code></td><td><code>true</code></td><td>Carry Go's fuzz cache between runs, so each session resumes where the last one stopped.</td></tr>
+          <tr><td><code>events-file</code></td><td></td><td>Also save the run's <code>go test -json</code> event stream to this path, for <code>upload-artifact</code>, gotestsum or <code>gotest summary --input</code>; prefer a path under <code>runner.temp</code>. Needs gotest v1.36.0 or newer. Artifacts are not masked like logs: a token a test prints ends up in the file.</td></tr>
+          <tr><td><code>audit</code></td><td><code>false</code></td><td>Append <code>gotest audit</code>'s comparison with the base commit to the step summary: never for <code>false</code>, on <code>pull_request</code> events for <code>auto</code>, on every event that names a base for <code>true</code>.</td></tr>
+          <tr><td><code>audit-fail-on</code></td><td><em>none</em></td><td>Finding classes the audit fails the step on (<code>--fail-on</code>); empty reports and never fails.</td></tr>
+          <tr><td><code>audit-mutate</code></td><td><em>none</em></td><td>Experimental. Also judge the mutants of the changed lines (<code>--mutate</code>): a duration is their budget (<code>--mutate-budget</code>), <code>true</code> the CLI's default; empty mutates nothing.</td></tr>
+          <tr><td><code>scenarios</code></td><td><code>false</code></td><td>Append <code>gotest scenarios</code>' report, judged by the run's stream, to the step summary.</td></tr>
+          <tr><td><code>scenarios-fail-on</code></td><td><em>none</em></td><td>Scenario statuses the report fails the step on (<code>--fail-on</code>); empty reports and never fails.</td></tr>
+          <tr><td><code>attest</code></td><td><code>false</code></td><td>Experimental. Attest the run's result with the in-toto test-result predicate through <code>actions/attest</code>; the job must grant <code>id-token: write</code> and <code>attestations: write</code>.</td></tr>
           <tr><td><code>version</code></td><td><code>gomod</code></td><td>Version to install, or <code>gomod</code> to resolve from <code>go.mod</code>.</td></tr>
         </tbody>
       </table>
@@ -745,16 +947,23 @@ FAIL  pkg/bar TestProcessOrder / concurrent writes (1.2s)
         <tbody>
           <tr><td><code>exit-code</code></td><td>Test process exit code.</td></tr>
           <tr><td><code>coverage</code></td><td>Coverage percentage (empty if coverage not enabled).</td></tr>
+          <tr><td><code>events-file</code></td><td>Absolute path of the saved event stream (empty unless <code>events-file</code> is set and the file was written).</td></tr>
           <tr><td><code>badge</code></td><td>Path of the rendered coverage badge SVG (empty unless <code>badge</code> is enabled and the tests ran).</td></tr>
+          <tr><td><code>audit-report</code></td><td>Path of the audit's Markdown document (empty when the audit did not run).</td></tr>
+          <tr><td><code>scenarios-report</code></td><td>Path of the scenarios' Markdown document (empty when the report did not run).</td></tr>
+          <tr><td><code>attestation-url</code></td><td>URL of the run's attestation (empty unless <code>attest</code> is enabled and it was made).</td></tr>
+          <tr><td><code>bench-report</code></td><td>Path to the <code>gotest bench --json</code> report file (empty if <code>bench</code> is not enabled).</td></tr>
+          <tr><td><code>bench-breached-keys</code></td><td>Comma-joined benchmark keys that breached the gate (empty if none or no gate).</td></tr>
+          <tr><td><code>fuzz-crashers</code></td><td>Comma-joined workspace-relative paths of the corpus files the fuzz session added (empty if none or <code>fuzz</code> is not enabled).</td></tr>
         </tbody>
       </table>
 
       <h3>Version resolution</h3>
-      <p>By default (<code>version: gomod</code>), the action runs <code>go&nbsp;run&nbsp;github.com/mvrahden/go-test/cmd/gotest</code>, which resolves the version pinned in your project's <code>go.mod</code>. This keeps the CLI version in sync with the library you already depend on — no version drift between CI and local development.</p>
-      <p>Set <code>version: latest</code> or a specific tag (e.g. <code>v1.2.0</code>) to install a standalone binary via <code>go install</code> instead. This is useful when your project doesn't depend on go-test as a library.</p>
+      <p>By default (<code>version: gomod</code>), the action runs the gotest your project's <code>go.mod</code> selects: <code>go&nbsp;tool</code> when the tool is declared there, <code>go&nbsp;run</code> otherwise. This keeps the CLI version in sync with the library you already depend on — no version drift between CI and local development.</p>
+      <p>Prefer the module pin. If you need a standalone CLI, set <code>version</code> to the matching release tag (for example <code>v1.43.0</code>).</p>
 
       <div class="callout">
-        To use the <code>gomod</code> default, ensure gotest is in your <code>go.mod</code>: use a <code>tool</code> directive (Go 1.24+) or add it via <code>go get github.com/mvrahden/go-test/cmd/gotest</code>.
+        To use the <code>gomod</code> default, ensure gotest is in your <code>go.mod</code>: declare it as a tool with <code>go get -tool github.com/mvrahden/go-test/cmd/gotest@&lt;version&gt;</code>, naming a release whose go line your module takes (a bare or <code>@latest</code> <code>go get</code> can raise your module's go line).
       </div>
 
       <h3>Manual CI setup</h3>
@@ -767,4 +976,6 @@ FAIL  pkg/bar TestProcessOrder / concurrent writes (1.2s)
         <pre>go test -json ./... | gotest summary --input=-</pre>
       </div>
     </section>
+  </div>
+  </div>
   </div>

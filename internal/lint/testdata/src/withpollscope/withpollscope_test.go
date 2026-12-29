@@ -1,7 +1,10 @@
-package withpollscope //nolint:stdlib-test
+package withpollscope //nolint:stdlib-test // stdlib tests are this fixture's input
 
 import (
+	"bytes"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -136,6 +139,45 @@ func TestNestedEventually(t *testing.T) {
 	gotest.Eventually(t, time.Second, time.Millisecond, func(outer *gotest.R) {
 		gotest.Consistently(outer, time.Millisecond, time.Millisecond, func(inner *gotest.R) {
 			gotest.True(inner, true)
+		})
+	})
+}
+
+// The outer t handed to a helper escapes the poll as surely as a direct use.
+func checkReady(t *testing.T) { gotest.True(t, true) }
+
+func checkReadyG(t *gotest.T) { gotest.True(t, true) }
+
+func checkPolled(r *gotest.R) { gotest.True(r, true) }
+
+func TestHelperInsideCallback(t *testing.T) {
+	gotest.Eventually(t, time.Second, time.Millisecond, func(poll *gotest.R) {
+		checkReady(t)     // want `t passed to checkReady in poll callback bypasses assertion recording — use poll`
+		checkPolled(poll) // ok
+	})
+}
+
+func pollWithGotestT(t *gotest.T) {
+	gotest.Consistently(t, time.Second, time.Millisecond, func(poll *gotest.R) {
+		checkReadyG(t) // want `t passed to checkReadyG in poll callback bypasses assertion recording — use poll`
+	})
+}
+
+// Calls that only share an assertion's name and take plain values stay
+// silent.
+func TestNamesakesInsideCallback(t *testing.T) {
+	out, a, b, xs := "ready", []byte("a"), []byte("a"), []int{1}
+	gotest.Eventually(t, time.Second, time.Millisecond, func(poll *gotest.R) {
+		_ = strings.Contains(out, "ready")
+		_ = bytes.Equal(a, b)
+		_ = slices.Contains(xs, 1)
+	})
+}
+
+func TestOuterRecorderInsideNestedPoll(t *testing.T) {
+	gotest.Eventually(t, time.Second, time.Millisecond, func(outer *gotest.R) {
+		gotest.Consistently(outer, time.Second, time.Millisecond, func(inner *gotest.R) {
+			gotest.True(outer, true) // want `use inner instead of outer in poll callback passed to Consistently`
 		})
 	})
 }

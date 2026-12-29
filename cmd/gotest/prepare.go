@@ -1,26 +1,44 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/signal"
 	"path/filepath"
 
+	"github.com/mvrahden/go-test/internal/about"
+	"github.com/mvrahden/go-test/internal/config"
 	"github.com/mvrahden/go-test/internal/gotestgen"
 	"github.com/mvrahden/go-test/internal/gotestrunner"
 )
 
+// prepareOutput is the document of "gotest prepare"; Version opens it.
 type prepareOutput struct {
+	Version     string `json:"version"`
 	OverlayFile string `json:"overlayFile"`
 	Dir         string `json:"dir"`
 	StateFile   string `json:"stateFile,omitempty"`
+	// Tags are the build tags the overlay was generated under; a build
+	// without them leaves its harness out.
+	Tags string `json:"tags,omitempty"`
 }
 
 func runPrepare(inv Invocation) int { //nolint:gocritic // hugeParam: stable API
-	args := inv.TagArgs()
-	patterns := ExtractPackagePatterns(args)
+	own, args, err := SplitArgs(inv.TagArgs(), controlAllowed)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "FAIL: %s\n", err)
+		return 2
+	}
+	control, err := parseControlFlag(own)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "FAIL: %s\n", err)
+		return 2
+	}
+	patterns, err := ExtractPackagePatterns(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "FAIL: %s\n", err)
+		return 2
+	}
 	tags, _ := extractTagsFlag(args)
 	var buildFlags []string
 	if tags != "" {
@@ -36,10 +54,9 @@ func runPrepare(inv Invocation) int { //nolint:gocritic // hugeParam: stable API
 		return 2
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(),
-		shutdownSignals...)
+	ctx, stop := shutdownContext(control)
 
-	overlay, cleanup, err := gotestrunner.GenerateOverlay(loaded, nil, false, false)
+	overlay, cleanup, err := gotestrunner.GenerateOverlay(loaded, nil, false, false, prepareHarvestSeeds(inv.Config))
 	if err != nil {
 		stop()
 		fmt.Fprintf(os.Stderr, "FAIL: %s\n", err)
@@ -48,7 +65,7 @@ func runPrepare(inv Invocation) int { //nolint:gocritic // hugeParam: stable API
 
 	var setupProc *gotestrunner.SharedFixtureProcess
 	if len(overlay.SharedFixtures) > 0 {
-		setupProc, err = gotestrunner.StartSharedFixtures(ctx, overlay.WorkDir, overlay.SharedFixtures, 0)
+		setupProc, err = gotestrunner.StartSharedFixtures(ctx, overlay.WorkDir, overlay.SharedFixtures, 0, buildFlags...)
 		if err != nil {
 			stop()
 			cleanup()
@@ -64,17 +81,18 @@ func runPrepare(inv Invocation) int { //nolint:gocritic // hugeParam: stable API
 		}
 	}
 
-	stop()
-
 	out := prepareOutput{
-		OverlayFile: filepath.Join(overlay.CacheDir, "overlay.json"),
+		Version:     about.ResolvedVersion(),
+		OverlayFile: filepath.Join(overlay.OverlayDir, "overlay.json"),
 		Dir:         overlay.WorkDir,
+		Tags:        tags,
 	}
 	if setupProc != nil {
 		out.StateFile = setupProc.StateFile()
 	}
 
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+		stop()
 		if setupProc != nil {
 			_ = setupProc.Teardown()
 		}
@@ -83,13 +101,27 @@ func runPrepare(inv Invocation) int { //nolint:gocritic // hugeParam: stable API
 		return 2
 	}
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, shutdownSignals...)
-	<-sigCh
+	// The handler stays installed from setup to shutdown: a signal that lands
+	// right after the JSON line must still tear the fixtures down.
+	<-ctx.Done()
+	stop()
 
+	code := 0
 	if setupProc != nil {
-		_ = setupProc.Teardown()
+		// A fixture that fails to release what it held is a real failure
+		// here as in a run: the editor that asked for the fixtures must
+		// learn that something was left behind.
+		if err := setupProc.Teardown(); err != nil {
+			fmt.Fprintf(os.Stderr, "FAIL: shared fixture teardown: %s\n", err)
+			code = 1
+		}
 	}
 	cleanup()
-	return 0
+	return code
+}
+
+// prepareHarvestSeeds mirrors a run: the project's fuzz.harvest setting
+// decides whether the overlay carries harvested seeds.
+func prepareHarvestSeeds(cfg config.ProjectConfig) bool { //nolint:gocritic // hugeParam: stable API
+	return cfg.Fuzz.HarvestSeeds()
 }

@@ -1,4 +1,6 @@
 import * as vscode from "vscode";
+import { sessions } from "./sessions.js";
+import { liveRuns, type RunProgress } from "./liveProgress.js";
 import * as path from "node:path";
 import type { GoTestController } from "./testController.js";
 import type { DiscoveryCache } from "./discovery.js";
@@ -10,9 +12,11 @@ import {
   groupByPackage,
   buildRunFilter,
   resolveAncestorItems,
+  erroredItem,
 } from "./runnerUtils.js";
 import { executeBatch } from "./batchRunner.js";
 import type { RunRegistry } from "./runRegistry.js";
+import type { RunPiece } from "./specStore.js";
 
 export interface ParsedFileCoverage {
   absPath: string;
@@ -249,7 +253,7 @@ export class CoverageRunner implements vscode.Disposable {
     private readonly cache: DiscoveryCache,
     private readonly store: CoverageStore,
     private readonly outputChannel: vscode.LogOutputChannel,
-    private readonly onJsonOutput: (json: string) => void,
+    private readonly onJsonOutput: (pieces: RunPiece[]) => void,
     private readonly registry: RunRegistry,
   ) {}
 
@@ -291,6 +295,15 @@ export class CoverageRunner implements vscode.Disposable {
       packages: items.map((i) => i.id),
     }).id;
     this.activeRecordId = recordId;
+    const target = items.length === 1 ? items[0].id : `${items.length} items`;
+    const progress = liveRuns.start(`${target} with coverage`);
+    const session = sessions.add({
+      kind: "coverage",
+      folder: this.cache.getWorkspaceDir(items[0].id) ?? "",
+      target,
+      stop: () => cts.cancel(),
+      progress,
+    });
 
     let resolveRun!: () => void;
     this.previousRunPromise = new Promise<void>((r) => {
@@ -305,7 +318,7 @@ export class CoverageRunner implements vscode.Disposable {
       }
 
       const groups = groupByPackage(items);
-      let allJsonOutput = "";
+      const pieces: RunPiece[] = [];
 
       interface PkgInfo {
         importPath: string;
@@ -322,9 +335,11 @@ export class CoverageRunner implements vscode.Disposable {
         const pkg = this.cache.getPackage(importPath);
         if (!pkg) {
           for (const item of groupItems) {
-            run.errored(
+            erroredItem(
+              run,
+              this.controller,
               item,
-              new vscode.TestMessage(`Package not found: ${importPath}`),
+              `Package not found: ${importPath}`,
             );
           }
           continue;
@@ -333,11 +348,11 @@ export class CoverageRunner implements vscode.Disposable {
         const workspaceDir = this.cache.getWorkspaceDir(importPath);
         if (!workspaceDir) {
           for (const item of groupItems) {
-            run.errored(
+            erroredItem(
+              run,
+              this.controller,
               item,
-              new vscode.TestMessage(
-                `Workspace folder not found for: ${importPath}`,
-              ),
+              `Workspace folder not found for: ${importPath}`,
             );
           }
           continue;
@@ -388,25 +403,32 @@ export class CoverageRunner implements vscode.Disposable {
         const filtered = pkgInfos.filter((p) => p.filter);
 
         if (unfiltered.length > 0) {
-          allJsonOutput += await this.runCoverageBatch(
-            unfiltered,
-            undefined,
-            workspaceDir,
-            testFlags,
-            run,
-            effectiveToken,
+          pieces.push(
+            await this.runCoverageBatch(
+              unfiltered,
+              undefined,
+              workspaceDir,
+              testFlags,
+              run,
+              effectiveToken,
+              false,
+              progress,
+            ),
           );
         }
 
         if (unfilteredTestOnly.length > 0) {
-          allJsonOutput += await this.runCoverageBatch(
-            unfilteredTestOnly,
-            undefined,
-            workspaceDir,
-            testFlags,
-            run,
-            effectiveToken,
-            true,
+          pieces.push(
+            await this.runCoverageBatch(
+              unfilteredTestOnly,
+              undefined,
+              workspaceDir,
+              testFlags,
+              run,
+              effectiveToken,
+              true,
+              progress,
+            ),
           );
         }
 
@@ -417,14 +439,17 @@ export class CoverageRunner implements vscode.Disposable {
             }
             continue;
           }
-          allJsonOutput += await this.runCoverageBatch(
-            [info],
-            info.filter,
-            workspaceDir,
-            testFlags,
-            run,
-            effectiveToken,
-            coverTestOnly && info.testOnly,
+          pieces.push(
+            await this.runCoverageBatch(
+              [info],
+              info.filter,
+              workspaceDir,
+              testFlags,
+              run,
+              effectiveToken,
+              coverTestOnly && info.testOnly,
+              progress,
+            ),
           );
         }
       }
@@ -441,10 +466,14 @@ export class CoverageRunner implements vscode.Disposable {
       await this.store.flush();
       await this.controller.saveResults();
 
-      if (allJsonOutput) {
-        this.onJsonOutput(allJsonOutput);
+      // Ended before the panel takes the finished run.
+      progress.end();
+      if (pieces.some((p) => p.stream)) {
+        this.onJsonOutput(pieces);
       }
     } finally {
+      progress.end();
+      session.dispose();
       const wasCancelled = effectiveToken.isCancellationRequested;
       if (this.activeRecordId === recordId) {
         if (wasCancelled) {
@@ -479,8 +508,10 @@ export class CoverageRunner implements vscode.Disposable {
     run: vscode.TestRun,
     token: vscode.CancellationToken,
     testOnly?: boolean,
-  ): Promise<string> {
+    progress?: RunProgress,
+  ): Promise<RunPiece> {
     const result = await executeBatch({
+      progress,
       pkgInfos,
       filter,
       workspaceDir,
@@ -489,10 +520,11 @@ export class CoverageRunner implements vscode.Disposable {
       token,
       controller: this.controller,
       outputChannel: this.outputChannel,
+      knownPackages: this.cache.packages,
       label: "coverage",
       coverage: { store: this.store, testOnly },
     });
-    return result.stdout;
+    return result.piece;
   }
 
   dispose(): void {

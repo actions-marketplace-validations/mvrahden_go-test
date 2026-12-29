@@ -1,6 +1,8 @@
 import * as vscode from "vscode";
 import * as path from "node:path";
 import type { DiscoveryCache } from "./discovery.js";
+import { methodItemId, suiteItemId } from "./types.js";
+import { sessionCrasherCounts } from "./fuzz.js";
 import { hostPlatform, type BenchResultStore } from "./benchResultStore.js";
 import { formatBenchAnnotation } from "./benchReport.js";
 
@@ -27,10 +29,10 @@ export class GoTestCodeLensProvider
     }
   }
 
-  provideCodeLenses(
+  async provideCodeLenses(
     document: vscode.TextDocument,
     _token: vscode.CancellationToken,
-  ): vscode.CodeLens[] {
+  ): Promise<vscode.CodeLens[]> {
     if (!document.fileName.endsWith("_test.go")) {
       return [];
     }
@@ -76,6 +78,19 @@ export class GoTestCodeLensProvider
     }
 
     const docText = document.getText();
+    // What promote would take, per fuzz wrapper; read once per render.
+    let pendingCrashers: Promise<Map<string, number>> | undefined;
+    const pending = () =>
+      (pendingCrashers ??= sessionCrasherCounts(
+        pkg.dir,
+        new Set(
+          pkg.suites.flatMap((s) =>
+            (s.fuzzers ?? []).map((m) => `Fuzz${s.name}_${m.name}`),
+          ),
+        ),
+        { cwd: this.cache.getWorkspaceDir(importPath) },
+      ));
+
     const fileSuites = pkg.suites.filter(
       (s) => path.join(pkg.dir, s.file) === docPath,
     );
@@ -84,7 +99,7 @@ export class GoTestCodeLensProvider
       const suiteInFile = path.join(pkg.dir, suite.file) === docPath;
       if (suiteInFile) {
         const range = new vscode.Range(suite.line - 1, 0, suite.line - 1, 0);
-        const testPath = `${importPath}/${suite.name}`;
+        const testPath = suiteItemId(importPath, suite, pkg.suites);
 
         lenses.push(
           new vscode.CodeLens(range, {
@@ -109,7 +124,10 @@ export class GoTestCodeLensProvider
       for (let i = 0; i < fileMethods.length; i++) {
         const method = fileMethods[i];
         const range = new vscode.Range(method.line - 1, 0, method.line - 1, 0);
-        const testPath = `${importPath}/${suite.name}/${method.name}`;
+        const testPath = methodItemId(
+          suiteItemId(importPath, suite, pkg.suites),
+          method,
+        );
 
         lenses.push(
           new vscode.CodeLens(range, {
@@ -208,9 +226,54 @@ export class GoTestCodeLensProvider
         }
       }
 
+      const fileFuzzers = (suite.fuzzers ?? []).filter(
+        (m) => path.join(pkg.dir, m.file) === docPath,
+      );
+
+      for (const method of fileFuzzers) {
+        const range = new vscode.Range(method.line - 1, 0, method.line - 1, 0);
+
+        // "Run" replays the target's seeds as an ordinary test run, through
+        // the same explorer item a click in the tree would use; "Fuzz" starts
+        // a budgeted search; "Debug Seeds" replays the seeds under the debugger.
+        lenses.push(
+          new vscode.CodeLens(range, {
+            title: "▶ Run",
+            command: "gotest.runTest",
+            arguments: [
+              methodItemId(suiteItemId(importPath, suite, pkg.suites), method),
+            ],
+          }),
+          new vscode.CodeLens(range, {
+            title: "▶ Fuzz",
+            command: "gotest.runFuzz",
+            arguments: [importPath, suite.name, method.name],
+          }),
+          new vscode.CodeLens(range, {
+            title: "Debug Seeds",
+            command: "gotest.debugFuzz",
+            arguments: [importPath, suite.name, method.name],
+          }),
+        );
+
+        // The latest session's crashers surface where the target lives,
+        // counted as promote will take them; older corpus files never count.
+        const crasherCount =
+          (await pending()).get(`Fuzz${suite.name}_${method.name}`) ?? 0;
+        if (crasherCount > 0) {
+          lenses.push(
+            new vscode.CodeLens(range, {
+              title: `⚠ Promote ${crasherCount} crasher${crasherCount === 1 ? "" : "s"}`,
+              command: "gotest.promoteCrashers",
+              arguments: [importPath],
+            }),
+          );
+        }
+      }
+
       if (suiteInFile && suiteHasSnapshots) {
         const range = new vscode.Range(suite.line - 1, 0, suite.line - 1, 0);
-        const testPath = `${importPath}/${suite.name}`;
+        const testPath = suiteItemId(importPath, suite, pkg.suites);
         lenses.push(
           new vscode.CodeLens(range, {
             title: "↻ Update Snapshots",

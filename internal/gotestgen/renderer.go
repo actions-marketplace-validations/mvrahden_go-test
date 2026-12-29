@@ -5,11 +5,14 @@ import (
 	"embed"
 	"fmt"
 	"go/format"
+	gotypes "go/types"
+	"slices"
+	"sort"
+	"strings"
 	"text/template"
 
 	"github.com/mvrahden/go-test/internal/about"
 	"github.com/mvrahden/go-test/internal/gotestast"
-	"github.com/mvrahden/go-test/internal/x/slices"
 	"golang.org/x/tools/go/packages"
 )
 
@@ -17,17 +20,38 @@ import (
 var templates embed.FS
 
 var (
-	headerTpl = template.Must(template.New("header").ParseFS(templates, "static/header.*"))
-	gotestTpl = template.Must(template.New("gotest").ParseFS(templates, "static/gotest.*"))
+	headerTpl = template.Must(template.New("header").ParseFS(templates, "static/header.*.tpl"))
+	gotestTpl = template.Must(template.New("gotest").Funcs(template.FuncMap{"dict": dict}).ParseFS(templates, "static/gotest.*.tpl"))
 )
 
-// FlatFixtureSuite describes a suite with its fixture dependency graph,
-// used for generating per-suite Test functions.
-type FlatFixtureSuite struct {
-	Suite         *gotestast.TestSuiteSpec
-	Fixture       *ResolvedFixture
-	FixtureOrder  []*ResolvedFixture
-	FixtureFields map[string]string
+// dict builds a template argument from key/value pairs.
+func dict(kv ...any) (map[string]any, error) {
+	if len(kv)%2 != 0 {
+		return nil, fmt.Errorf("dict: odd number of arguments")
+	}
+	m := make(map[string]any, len(kv)/2)
+	for i := 0; i < len(kv); i += 2 {
+		k, ok := kv[i].(string)
+		if !ok {
+			return nil, fmt.Errorf("dict: key %v is not a string", kv[i])
+		}
+		m[k] = kv[i+1]
+	}
+	return m, nil
+}
+
+// SuiteFixtureSet is the part of the package's fixture DAG one suite reaches.
+// Every wrapper of the suite holds exactly these nodes and wires these fields.
+type SuiteFixtureSet struct {
+	Nodes  []string            // DAG node names: shared fixtures, then package fixtures
+	Fields []SuiteFixtureField // the suite's own fixture fields
+	Order  []*BoundFixture     // package fixtures, dependencies first
+}
+
+// SuiteFixtureField wires one suite field to the variable its fixture lives in.
+type SuiteFixtureField struct {
+	Name string
+	Var  string
 }
 
 // SharedFixtureRef describes a shared fixture embedded in a package fixture.
@@ -50,9 +74,12 @@ type SharedFixtureNodeVM struct {
 	HasConfig     bool
 	HasHydrate    bool
 	HasDehydrate  bool
+	HydrateAt     string
+	DehydrateAt   string
 	PkgPath       string
 	DependsOn     []string
 	ParentFields  map[string]string // parent shared fixture identifier → field name
+	Named         *gotypes.Named    // the fixture type, nil when unknown
 }
 
 type headerImport struct {
@@ -60,165 +87,253 @@ type headerImport struct {
 	Path string
 }
 
-type renderer struct{}
+type renderer struct {
+	tags []string // the build tags the package was loaded under
+}
 
-func (r renderer) RenderTestSuiteSpec(pkg *packages.Package, spec SpecOutcome, resolved *ResolveResult) ([]byte, error) { //nolint:gocritic // hugeParam: stable API
+// RenderTestSuiteSpec renders the generated test file for pkg. The returned
+// FuzzTargetSet is the fan-out the file was rendered with — nil when the package
+// fuzzes nothing; its ParamsByFunc is what the stale-corpus pre-flight
+// compares each target's corpus entries against.
+func (r renderer) RenderTestSuiteSpec(pkg *packages.Package, spec SpecOutcome, resolved *Binding, harvestSeeds bool) ([]byte, *FuzzTargetSet, error) { //nolint:gocritic // hugeParam: stable API
 	if pkg == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if len(spec.EffectiveTestSuites) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	fixtureBound := resolved.FixtureBound
-	standalone := resolved.Standalone
 	allFixtures := resolved.AllFixtures
 	sfNodeVMs := buildSharedFixtureNodeVMs(resolved.RequiredSharedFixtures)
 	hasFixtures := len(resolved.RootFixtures) > 0 || len(sfNodeVMs) > 0
 
+	// Every harness references gotestruntime: the ƒƒ_GOTEST_exec sentinel takes a
+	// gotestruntime.TestCase, and each Test function runs its methods there.
+	imps := newImportSet(pkg.PkgPath)
+	imps.std("testing")
+	imps.std(gotestImport)
+	imps.std(about.Repo + "/pkg/gotestruntime")
+	if hasFixtures {
+		if usesContext(allFixtures, sfNodeVMs) {
+			imps.std("context")
+		}
+		imps.std("time")
+	}
+
+	// Fixture packages take their aliases in path order, so a/pg is ƒpg0.
+	var fixturePkgs []*gotypes.Package
+	for _, rf := range allFixtures {
+		fixturePkgs = append(fixturePkgs, rf.Named.Obj().Pkg())
+	}
+	for _, sf := range sfNodeVMs {
+		if sf.Named != nil {
+			fixturePkgs = append(fixturePkgs, sf.Named.Obj().Pkg())
+		}
+	}
+	sort.Slice(fixturePkgs, func(i, j int) bool { return fixturePkgs[i].Path() < fixturePkgs[j].Path() })
+	for _, p := range fixturePkgs {
+		if p.Path() != pkg.PkgPath {
+			imps.use(p.Path(), p.Name())
+		}
+	}
+
+	// Resolved before anything is written: a non-fuzzable argument type is a
+	// generation-time refusal, not a half-written file.
+	fans, err := buildFuzzTargets(pkg, spec.EffectiveTestSuites, imps)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	refs := typeRefs{
+		Fixtures: map[string]string{},
+		Shared:   map[string]string{},
+		Contexts: map[string]string{},
+	}
+	for _, rf := range allFixtures {
+		refs.Fixtures[rf.Identifier] = imps.typeRef(rf.Named)
+	}
+	for _, sf := range sfNodeVMs {
+		refs.Shared[sf.Identifier] = sf.QualifiedType
+		if sf.Named != nil {
+			refs.Shared[sf.Identifier] = imps.typeRef(sf.Named)
+		}
+	}
+	for _, ts := range spec.EffectiveTestSuites {
+		if ts.HasReturningBeforeEach() {
+			refs.Contexts[ts.Identifier()] = contextTypeRef(pkg, ts, imps)
+		}
+	}
+
+	suiteFixtures := buildSuiteFixtureSets(resolved, sfNodeVMs)
+
 	buf := bytes.NewBuffer(nil)
-	if err := r.renderFileHeader(buf, pkg, spec, hasFixtures, resolved.SuiteSharedFixtures, allFixtures, sfNodeVMs); err != nil {
-		return nil, fmt.Errorf("failed rendering file header. err: %w", err)
+	if err := r.renderFixtures(buf, allFixtures, sfNodeVMs, refs); err != nil {
+		return nil, nil, fmt.Errorf("failed rendering fixtures. err: %w", err)
 	}
 
-	if len(fixtureBound) > 0 || len(sfNodeVMs) > 0 {
-		var fixtureTestNames []string
-		for _, ts := range fixtureBound {
-			fixtureTestNames = append(fixtureTestNames, ts.Identifier())
-		}
-		for _, ts := range standalone {
-			if _, hasSF := resolved.SuiteSharedFixtures[ts.Identifier()]; hasSF {
-				fixtureTestNames = append(fixtureTestNames, ts.Identifier())
-			}
-		}
-		if err := r.renderFixtures(buf, fixtureBound, allFixtures, resolved.SuiteFixtureFields, sfNodeVMs, fixtureTestNames); err != nil {
-			return nil, fmt.Errorf("failed rendering fixture suites. err: %w", err)
-		}
+	if err := r.renderTestSuites(buf, spec, suiteFixtures, refs); err != nil {
+		return nil, nil, fmt.Errorf("failed rendering test suites. err: %w", err)
 	}
 
-	if len(standalone) > 0 || len(spec.SkippedTestSuites) > 0 {
-		standaloneSpec := SpecOutcome{
-			EffectiveTestSuites: standalone,
-			SkippedTestSuites:   spec.SkippedTestSuites,
-			SkippedTestCases:    spec.SkippedTestCases,
-		}
-		if err := r.renderTestSuites(buf, standaloneSpec, resolved.SuiteSharedFixtures); err != nil {
-			return nil, fmt.Errorf("failed rendering test suites. err: %w", err)
-		}
+	if err := r.renderBenchSuites(buf, spec, suiteFixtures); err != nil {
+		return nil, nil, fmt.Errorf("failed rendering benchmark suites. err: %w", err)
+	}
+	if err := r.renderFuzzSuites(buf, pkg, spec, suiteFixtures, harvestSeeds, fans); err != nil {
+		return nil, nil, fmt.Errorf("failed rendering fuzz suites. err: %w", err)
 	}
 
-	if err := r.renderBenchSuites(buf, spec, resolved.SuiteSharedFixtures, allFixtures, resolved.SuiteFixtureFields); err != nil {
-		return nil, fmt.Errorf("failed rendering benchmark suites. err: %w", err)
+	// The header goes last in: only now is every import known.
+	head := bytes.NewBuffer(nil)
+	if err := r.renderFileHeader(head, pkg, imps); err != nil {
+		return nil, nil, fmt.Errorf("failed rendering file header. err: %w", err)
 	}
+	head.Write(buf.Bytes())
 
-	return r.formatOutput(buf)
+	out, err := r.formatOutput(head)
+	if err != nil {
+		return nil, fans, err
+	}
+	return withBuildTags(out, r.tags), fans, nil
 }
 
-func (r *renderer) renderFileHeader(buf *bytes.Buffer, pkg *packages.Package, spec SpecOutcome, hasFixtures bool, suiteSharedFixtures map[string][]SharedFixtureRef, allFixtures []*ResolvedFixture, sfNodes []*SharedFixtureNodeVM) error { //nolint:gocritic // hugeParam: stable API
+// typeRefs name the types the templates write out, each through the
+// generated file's own imports.
+type typeRefs struct {
+	Fixtures map[string]string // package fixture identifier → type
+	Shared   map[string]string // shared fixture node identifier → type
+	Contexts map[string]string // suite identifier → BeforeEach's returned type
+}
+
+// contextTypeRef names the type ts's BeforeEach returns.
+func contextTypeRef(pkg *packages.Package, ts *gotestast.TestSuiteSpec, imps *importSet) string {
+	if pkg.Types != nil {
+		if tn, ok := pkg.Types.Scope().Lookup(ts.Identifier()).(*gotypes.TypeName); ok {
+			obj, _, _ := gotypes.LookupFieldOrMethod(gotypes.NewPointer(tn.Type()), true, pkg.Types, "BeforeEach")
+			if fn, ok := obj.(*gotypes.Func); ok {
+				if sig, ok := fn.Type().(*gotypes.Signature); ok && sig.Results().Len() == 1 {
+					return imps.typeRef(sig.Results().At(0).Type())
+				}
+			}
+		}
+	}
+	return ts.ContextTypeName()
+}
+
+// usesContext reports whether the fixture section names context: every package
+// fixture node does, a shared fixture node only for Hydrate or Dehydrate.
+func usesContext(allFixtures []*BoundFixture, sfNodes []*SharedFixtureNodeVM) bool {
+	if len(allFixtures) > 0 {
+		return true
+	}
+	for _, sf := range sfNodes {
+		if sf.HasHydrate || sf.HasDehydrate {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *renderer) renderFileHeader(buf *bytes.Buffer, pkg *packages.Package, imps *importSet) error {
 	type TplData struct {
 		RepoName    string
 		PackageName string
 		Imports     []headerImport
 	}
-	// Every harness references gotestruntime: the ƒƒ_GOTEST_exec sentinel takes a
-	// gotestruntime.TestCase, and each Test function builds its lifecycle T there.
-	imports := []headerImport{
-		{Path: "testing"},
-		{Path: about.Repo + "/pkg/gotest"},
-		{Path: about.Repo + "/pkg/gotestruntime"},
-	}
-	if hasFixtures {
-		imports = append(imports,
-			headerImport{Path: "context"},
-			headerImport{Path: "sync/atomic"},
-			headerImport{Path: "time"},
-		)
-	}
-	// This condition must stay identical to the one guarding the ƒfailed
-	// declaration in gotest.suites.tpl. A parallel suite whose every method is
-	// excluded stays in EffectiveTestSuites with no TestCases, so the template
-	// emits no atomic.Bool. format.Source does not type-check and would let the
-	// stray import through; it is `go test` that then refuses the whole generated
-	// package with "imported and not used".
-	if !hasFixtures && slices.Any(spec.EffectiveTestSuites, func(v *gotestast.TestSuiteSpec, idx int) bool {
-		return v.IsMethodParallel() && len(v.TestCases()) > 0
-	}) {
-		imports = append(imports, headerImport{Path: "sync/atomic"})
-	}
-	seenPkg := map[string]bool{}
-	for _, rf := range allFixtures {
-		if rf.PkgPath != "" && !seenPkg[rf.PkgPath] {
-			imports = append(imports, headerImport{Path: rf.PkgPath})
-			seenPkg[rf.PkgPath] = true
-		}
-		for _, sf := range rf.SharedFixtures {
-			if sf.PkgPath != "" && !seenPkg[sf.PkgPath] {
-				imports = append(imports, headerImport{Path: sf.PkgPath})
-				seenPkg[sf.PkgPath] = true
-			}
-		}
-	}
-	for _, refs := range suiteSharedFixtures {
-		for _, sf := range refs {
-			if sf.PkgPath != "" && !seenPkg[sf.PkgPath] {
-				imports = append(imports, headerImport{Path: sf.PkgPath})
-				seenPkg[sf.PkgPath] = true
-			}
-		}
-	}
-	for _, sf := range sfNodes {
-		if sf.PkgPath != "" && sf.PkgPath != pkg.PkgPath && !seenPkg[sf.PkgPath] {
-			imports = append(imports, headerImport{Path: sf.PkgPath})
-			seenPkg[sf.PkgPath] = true
-		}
-	}
-	for _, ts := range spec.EffectiveTestSuites {
-		if pkgPath := ts.ContextTypePkgPath(); pkgPath != "" && !seenPkg[pkgPath] {
-			imports = append(imports, headerImport{Path: pkgPath})
-			seenPkg[pkgPath] = true
-		}
-	}
 	data := TplData{
 		RepoName:    about.ShortInfo(),
 		PackageName: pkg.Name,
-		Imports:     imports,
+		Imports:     imps.imports(),
 	}
 	return headerTpl.ExecuteTemplate(buf, "header.go.tpl", map[string]any{"Header": data})
 }
 
-func (r *renderer) renderTestSuites(buf *bytes.Buffer, spec SpecOutcome, suiteSharedFixtures map[string][]SharedFixtureRef) error { //nolint:gocritic // hugeParam: stable API
-	return gotestTpl.ExecuteTemplate(buf, "gotest.suites.tpl", map[string]any{
-		"Spec":                spec,
-		"SuiteSharedFixtures": suiteSharedFixtures,
-	})
-}
+// Every wrapper template gets the same per-suite fixture sets, so each kind of
+// wrapper holds and wires a suite's fixtures the same way.
 
-func (r *renderer) renderBenchSuites(buf *bytes.Buffer, spec SpecOutcome, suiteSharedFixtures map[string][]SharedFixtureRef, allFixtures []*ResolvedFixture, suiteFixtureFields map[string][]FixtureFieldBinding) error { //nolint:gocritic // hugeParam: stable API
-	// Reuse the exact same fixture-bound view model gotest.fixture.tpl renders
-	// Test<Suite> from, reshaped as a map for O(1) per-suite template lookup
-	// (mirroring how SuiteSharedFixtures is already passed as a lookup map).
-	suiteFixtures := make(map[string]*FlatFixtureSuite)
-	for _, fs := range flattenSuitesDAG(allFixtures, suiteFixtureFields) {
-		suiteFixtures[fs.Suite.Identifier()] = &fs
+func (r *renderer) renderTestSuites(buf *bytes.Buffer, spec SpecOutcome, suiteFixtures map[string]SuiteFixtureSet, refs typeRefs) error { //nolint:gocritic // hugeParam: stable API
+	if len(spec.EffectiveTestSuites) == 0 && len(spec.SkippedTestSuites) == 0 {
+		return nil
 	}
-	return gotestTpl.ExecuteTemplate(buf, "gotest.bench.tpl", map[string]any{
-		"Spec":                spec,
-		"SuiteSharedFixtures": suiteSharedFixtures,
-		"SuiteFixtures":       suiteFixtures,
+	return gotestTpl.ExecuteTemplate(buf, "gotest.suites.tpl", map[string]any{
+		"Spec":         spec,
+		"Fixtures":     suiteFixtures,
+		"ContextTypes": refs.Contexts,
 	})
 }
 
-func (r *renderer) renderFixtures(buf *bytes.Buffer, fixtureBound []*gotestast.TestSuiteSpec, allFixtures []*ResolvedFixture, suiteFixtureFields map[string][]FixtureFieldBinding, sfNodes []*SharedFixtureNodeVM, fixtureTestNames []string) error {
+func (r *renderer) renderBenchSuites(buf *bytes.Buffer, spec SpecOutcome, suiteFixtures map[string]SuiteFixtureSet) error { //nolint:gocritic // hugeParam: stable API
+	return gotestTpl.ExecuteTemplate(buf, "gotest.bench.tpl", map[string]any{
+		"Spec":     spec,
+		"Fixtures": suiteFixtures,
+	})
+}
+
+func (r *renderer) renderFuzzSuites(buf *bytes.Buffer, pkg *packages.Package, spec SpecOutcome, suiteFixtures map[string]SuiteFixtureSet, harvestSeeds bool, fans *FuzzTargetSet) error { //nolint:gocritic // hugeParam: stable API
+	harvested, err := harvestedSeedsForTemplate(pkg, spec, harvestSeeds)
+	if err != nil {
+		return err
+	}
+	// Passed as flat values rather than the set itself, so the template
+	// never has to dereference a nil *FuzzTargetSet.
+	targets := map[string]string{}
+	var fanSource string
+	if fans != nil {
+		for _, ref := range fans.Targets {
+			targets[ref.FuncName] = ref.Expr
+		}
+		fanSource = fans.Source
+	}
+	return gotestTpl.ExecuteTemplate(buf, "gotest.fuzz.tpl", map[string]any{
+		"Spec":           spec,
+		"Fixtures":       suiteFixtures,
+		"HarvestedSeeds": harvested,
+		"FuzzTargets":    targets,
+		"FuzzFanSource":  fanSource,
+	})
+}
+
+// harvestedSeedsForTemplate computes, for each generated Fuzz<Suite>_<Method>
+// func, the pre-joined comma-separated f.Add(...) argument strings for its
+// harvested seed corpus. Returns nil (no-op) when harvesting is disabled or
+// no fuzz methods are present.
+func harvestedSeedsForTemplate(pkg *packages.Package, spec SpecOutcome, harvestSeeds bool) (map[string][]string, error) { //nolint:gocritic // hugeParam: stable API
+	if !harvestSeeds {
+		return nil, nil
+	}
+	hasFuzzers := slices.ContainsFunc(spec.EffectiveTestSuites, func(v *gotestast.TestSuiteSpec) bool {
+		return len(v.Fuzzers()) > 0
+	})
+	if !hasFuzzers {
+		return nil, nil
+	}
+	seeds, err := gotestast.HarvestSeeds(pkg, spec.EffectiveTestSuites)
+	if err != nil {
+		return nil, fmt.Errorf("failed harvesting fuzz seeds. err: %w", err)
+	}
+	if len(seeds) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]string, len(seeds))
+	for funcName, literals := range seeds {
+		joined := make([]string, len(literals))
+		for i, lit := range literals {
+			joined[i] = strings.Join(lit.Args, ", ")
+		}
+		out[funcName] = joined
+	}
+	return out, nil
+}
+
+func (r *renderer) renderFixtures(buf *bytes.Buffer, allFixtures []*BoundFixture, sfNodes []*SharedFixtureNodeVM, refs typeRefs) error { //nolint:gocritic // hugeParam: stable API
 	if len(allFixtures) == 0 && len(sfNodes) == 0 {
 		return nil
 	}
 
 	return gotestTpl.ExecuteTemplate(buf, "gotest.fixture.tpl", map[string]any{
-		"FixtureBoundSuites": fixtureBound,
 		"AllFixtures":        allFixtures,
-		"FlatSuites":         flattenSuitesDAG(allFixtures, suiteFixtureFields),
 		"SharedFixtureNodes": sfNodes,
-		"FixtureTestNames":   fixtureTestNames,
+		"FixtureTypes":       refs.Fixtures,
+		"SharedTypes":        refs.Shared,
 	})
 }
 
@@ -237,21 +352,15 @@ func buildSharedFixtureNodeVMs(sharedFixtures []SharedFixtureInfo) []*SharedFixt
 
 	stateKeyToID := make(map[string]string, len(sharedFixtures))
 	for i := range sharedFixtures {
-		id := sharedFixtures[i].Identifier
-		if sharedFixtures[i].PkgName != "" {
-			id = sharedFixtures[i].PkgName + "_" + sharedFixtures[i].Identifier
-		}
+		id := sharedFixtures[i].nodeID()
 		stateKeyToID[sharedFixtures[i].PkgPath+"."+sharedFixtures[i].Identifier] = id
 	}
 
 	var vms []*SharedFixtureNodeVM
 	for i := range sharedFixtures {
 		sf := &sharedFixtures[i]
-		id := sf.Identifier
+		id := sf.nodeID()
 		qualifiedType := sf.QualifiedType
-		if sf.PkgName != "" {
-			id = sf.PkgName + "_" + sf.Identifier
-		}
 
 		var dependsOn []string
 		for _, depKey := range sf.Dependencies {
@@ -277,83 +386,60 @@ func buildSharedFixtureNodeVMs(sharedFixtures []SharedFixtureInfo) []*SharedFixt
 			HasConfig:     sf.HasConfig,
 			HasHydrate:    sf.HasHydrate,
 			HasDehydrate:  sf.HasDehydrate,
+			HydrateAt:     sf.HydrateAt,
+			DehydrateAt:   sf.DehydrateAt,
 			PkgPath:       sf.PkgPath,
 			DependsOn:     dependsOn,
 			ParentFields:  parentFields,
+			Named:         sf.Named,
 		})
 	}
 	return vms
 }
 
-func flattenSuitesDAG(allFixtures []*ResolvedFixture, suiteFixtureFields map[string][]FixtureFieldBinding) []FlatFixtureSuite {
-	rfByID := make(map[string]*ResolvedFixture)
-	for _, rf := range allFixtures {
+// buildSuiteFixtureSets gives each suite the part of the fixture DAG it
+// reaches: its package fixtures and their parents, and every shared fixture
+// those or the suite name. Holding no more than that keeps a fixture the suite
+// never uses from costing it time, or failing it.
+func buildSuiteFixtureSets(resolved *Binding, sfNodes []*SharedFixtureNodeVM) map[string]SuiteFixtureSet {
+	rfByID := make(map[string]*BoundFixture, len(resolved.AllFixtures))
+	for _, rf := range resolved.AllFixtures {
 		rfByID[rf.Identifier] = rf
 	}
-
-	type suiteInfo struct {
-		suite   *gotestast.TestSuiteSpec
-		fixture *ResolvedFixture
+	suiteIDs := map[string]bool{}
+	for id := range resolved.SuiteFixtureFields {
+		suiteIDs[id] = true
 	}
-	var suites []suiteInfo
-	for _, rf := range allFixtures {
-		for _, s := range rf.ChildSuites {
-			suites = append(suites, suiteInfo{suite: s, fixture: rf})
-		}
+	for id := range resolved.SuiteSharedFixtures {
+		suiteIDs[id] = true
 	}
 
-	seen := make(map[string]bool)
-	var result []FlatFixtureSuite
-	for _, si := range suites {
-		if seen[si.suite.Identifier()] {
-			continue
+	sets := make(map[string]SuiteFixtureSet, len(suiteIDs))
+	for id := range suiteIDs {
+		var set SuiteFixtureSet
+		sharedKeys := map[string]bool{}
+		for _, key := range resolved.SuiteRequiredSharedFixtureKeys[id] {
+			sharedKeys[key] = true
 		}
-		seen[si.suite.Identifier()] = true
-
-		fixtureFields := make(map[string]string)
-		bindings := suiteFixtureFields[si.suite.Identifier()]
-		for _, b := range bindings {
-			fixtureFields[b.FixtureIdentifier] = b.FieldName
-		}
-
-		needed := collectTransitiveDepsRF(si.suite.Identifier(), suiteFixtureFields, rfByID)
-
-		var fixtureOrder []*ResolvedFixture
-		for _, rf := range allFixtures {
-			if needed[rf.Identifier] {
-				fixtureOrder = append(fixtureOrder, rf)
+		for _, sf := range sfNodes {
+			if sharedKeys[sf.StateKey] {
+				set.Nodes = append(set.Nodes, sf.Identifier)
 			}
 		}
-
-		result = append(result, FlatFixtureSuite{
-			Suite:         si.suite,
-			Fixture:       si.fixture,
-			FixtureOrder:  fixtureOrder,
-			FixtureFields: fixtureFields,
-		})
-	}
-	return result
-}
-
-func collectTransitiveDepsRF(suiteID string, suiteFixtureFields map[string][]FixtureFieldBinding, rfByID map[string]*ResolvedFixture) map[string]bool {
-	needed := make(map[string]bool)
-	bindings := suiteFixtureFields[suiteID]
-	var visit func(id string)
-	visit = func(id string) {
-		if needed[id] {
-			return
+		needed := collectTransitiveDepsRF(id, resolved.SuiteFixtureFields, rfByID)
+		for _, rf := range resolved.AllFixtures {
+			if needed[rf.Identifier] {
+				set.Nodes = append(set.Nodes, rf.Identifier)
+				set.Order = append(set.Order, rf)
+			}
 		}
-		needed[id] = true
-		rf := rfByID[id]
-		if rf == nil {
-			return
+		for _, b := range resolved.SuiteFixtureFields[id] {
+			set.Fields = append(set.Fields, SuiteFixtureField{Name: b.FieldName, Var: "ƒ_" + b.FixtureIdentifier})
 		}
-		for _, p := range rf.Parents {
-			visit(p.Identifier)
+		for _, ref := range resolved.SuiteSharedFixtures[id] {
+			set.Fields = append(set.Fields, SuiteFixtureField{Name: ref.FieldName, Var: "ƒ_sf_" + ref.Identifier})
 		}
+		sets[id] = set
 	}
-	for _, b := range bindings {
-		visit(b.FixtureIdentifier)
-	}
-	return needed
+	return sets
 }

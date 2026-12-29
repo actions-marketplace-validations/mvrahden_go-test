@@ -1,15 +1,32 @@
 import * as vscode from "vscode";
 import * as path from "node:path";
-import { access, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import type {
   DiscoverOutput,
   DiscoverPackage,
   DiscoverWarning,
 } from "./types.js";
-import { buildCliCommand, clearBinaryCache, formatCliCommand } from "./cli.js";
+import {
+  buildCliCommand,
+  checkProducerVersion,
+  clearBinaryCache,
+  CliBelowFloorError,
+  CliUnavailableError,
+  cliPackagePath,
+  formatCliCommand,
+} from "./cli.js";
+import { folderUsesGotest } from "./gomod.js";
 import { captureStdout, CaptureTimeoutError } from "./capture.js";
 import { discoveryTimeoutSeconds } from "./config.js";
 import type { DiscoverySnapshotStore } from "./discoverySnapshotStore.js";
+
+// parseDiscoverOutput reads the `gotest discover` payload, skipping anything
+// printed before its opening brace.
+export function parseDiscoverOutput(stdout: string): DiscoverOutput {
+  const jsonStart = stdout.indexOf("{");
+  const json = jsonStart > 0 ? stdout.substring(jsonStart) : stdout;
+  return JSON.parse(json) as DiscoverOutput;
+}
 
 export class DiscoveryCache implements vscode.Disposable {
   private cache = new Map<string, DiscoverPackage>();
@@ -207,48 +224,6 @@ export class DiscoveryService {
     return this.discover(workspaceDir, [pkgPattern]);
   }
 
-  private async isGoWorkspace(dir: string): Promise<boolean> {
-    for (const name of ["go.mod", "go.work"]) {
-      try {
-        await access(path.join(dir, name));
-        return true;
-      } catch {}
-    }
-    return false;
-  }
-
-  private async resolveWorkspacePatterns(
-    workspaceDir: string,
-  ): Promise<string[]> {
-    try {
-      const content = await readFile(
-        path.join(workspaceDir, "go.work"),
-        "utf-8",
-      );
-      const usePattern = /^\s*use\s*\(\s*([\s\S]*?)\s*\)/m;
-      const blockMatch = usePattern.exec(content);
-      if (blockMatch) {
-        const dirs = blockMatch[1]
-          .split("\n")
-          .map((l) => l.trim())
-          .filter((l) => l && !l.startsWith("//"));
-        if (dirs.length > 1) {
-          return dirs.map((d) => `${d}/...`);
-        }
-      }
-      const singleUse = /^\s*use\s+(\S+)/gm;
-      const singles: string[] = [];
-      let m: RegExpExecArray | null;
-      while ((m = singleUse.exec(content)) !== null) {
-        singles.push(m[1]);
-      }
-      if (singles.length > 1) {
-        return singles.map((d) => `${d}/...`);
-      }
-    } catch {}
-    return ["./..."];
-  }
-
   private static readonly MAX_RETRIES = 3;
   private static readonly RETRY_DELAYS_MS = [2_000, 4_000];
 
@@ -256,15 +231,23 @@ export class DiscoveryService {
     workspaceDir: string,
     patterns?: string[],
   ): Promise<void> {
-    if (!(await this.isGoWorkspace(workspaceDir))) {
+    // Asked here, not by the caller, so discovery and the folders the
+    // extension treats as active cannot disagree.
+    if (!(await folderUsesGotest(workspaceDir, cliPackagePath(workspaceDir)))) {
       this.outputChannel.info(
-        `[discovery] skipping non-Go workspace: ${workspaceDir}`,
+        `[discovery] skipping ${workspaceDir}: no go.mod here requires or declares gotest`,
       );
+      // A folder that stopped using gotest keeps no tree.
+      if (this.cache.packagesForWorkspace(workspaceDir).length > 0) {
+        this.cache.update([], true, workspaceDir, []);
+        this.snapshots?.update(workspaceDir, [], []);
+        this.snapshots?.save();
+      }
       return;
     }
 
     const effectivePatterns =
-      patterns ?? (await this.resolveWorkspacePatterns(workspaceDir));
+      patterns ?? (await workspacePatterns(workspaceDir));
 
     for (let attempt = 1; attempt <= DiscoveryService.MAX_RETRIES; attempt++) {
       if (this.pending.some((p) => p.workspaceDir === workspaceDir)) {
@@ -298,9 +281,8 @@ export class DiscoveryService {
         });
         const childMs = Date.now() - startedAt;
 
-        const jsonStart = stdout.indexOf("{");
-        const json = jsonStart > 0 ? stdout.substring(jsonStart) : stdout;
-        const output: DiscoverOutput = JSON.parse(json);
+        const output = parseDiscoverOutput(stdout);
+        checkProducerVersion(output.version, workspaceDir);
         const parsedMs = Date.now() - startedAt - childMs;
         const fullScan = effectivePatterns.some((p) => p.includes("..."));
         const warnings = output.warnings ?? [];
@@ -313,7 +295,7 @@ export class DiscoveryService {
           0,
         );
         this.outputChannel.info(
-          `[discovery] ${packages.length} package(s), ${suites} suite(s) in ` +
+          `[discovery] ${packages.length} package(s), ${suites} suite(s) from gotest ${output.version} in ` +
             `${childMs}ms child (${firstByteMs < 0 ? "no output" : `${firstByteMs}ms to first byte`}), ` +
             `${parsedMs}ms parse of ${Buffer.byteLength(stdout)}B, ${indexMs}ms index`,
         );
@@ -343,8 +325,10 @@ export class DiscoveryService {
         }
         // A timeout already spent the whole budget. Retrying spends it twice
         // more for the same answer and pushes the first error the user sees
-        // out past six minutes.
-        const retryable = !(err instanceof CaptureTimeoutError);
+        // out past six minutes. A CLI below the floor stays below it.
+        const retryable =
+          !(err instanceof CaptureTimeoutError) &&
+          !(err instanceof CliUnavailableError);
         if (retryable && attempt < DiscoveryService.MAX_RETRIES) {
           this.outputChannel.debug(
             `[discovery] attempt ${attempt}/${DiscoveryService.MAX_RETRIES} failed, retrying: ${message}`,
@@ -358,7 +342,8 @@ export class DiscoveryService {
             ? `[discovery] failed after ${DiscoveryService.MAX_RETRIES} attempts: ${message}`
             : `[discovery] failed: ${message}`,
         );
-        if (!this.hasShownError) {
+        // Below the floor the upgrade dialog has said it already.
+        if (!this.hasShownError && !(err instanceof CliBelowFloorError)) {
           this.hasShownError = true;
           // Say what went wrong. The advice below is right for a missing
           // toolchain and misleading for everything else — a timeout, a
@@ -381,4 +366,35 @@ export class DiscoveryService {
       }
     }
   }
+}
+
+// workspacePatterns are the packages a folder's discovery reads: every
+// module a go.work uses, else the folder's own tree.
+export async function workspacePatterns(
+  workspaceDir: string,
+): Promise<string[]> {
+  try {
+    const content = await readFile(path.join(workspaceDir, "go.work"), "utf-8");
+    const usePattern = /^\s*use\s*\(\s*([\s\S]*?)\s*\)/m;
+    const blockMatch = usePattern.exec(content);
+    if (blockMatch) {
+      const dirs = blockMatch[1]
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith("//"));
+      if (dirs.length > 1) {
+        return dirs.map((d) => `${d}/...`);
+      }
+    }
+    const singleUse = /^\s*use\s+(\S+)/gm;
+    const singles: string[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = singleUse.exec(content)) !== null) {
+      singles.push(m[1]);
+    }
+    if (singles.length > 1) {
+      return singles.map((d) => `${d}/...`);
+    }
+  } catch {}
+  return ["./..."];
 }

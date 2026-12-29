@@ -1,0 +1,12 @@
+Expect: ^FAIL .*conformance/cli CLIChanged .* / runs every package and says on stderr that no run is recorded \(
+Clause: when --changed is given in a working directory without a record → runs every package and says on stderr that no run is recorded
+--- a/cmd/gotest/changed.go
++++ b/cmd/gotest/changed.go
+@@ -128,7 +128,6 @@
+ 		}
+ 	}
+ 	if noRecord && len(kept) == 0 {
+-		fmt.Fprintf(os.Stderr, "gotest: --changed: no run of %s is recorded, so every package runs\n", dir)
+ 		plan.changed = narrowedTo(pkgs.Order, 0)
+ 		plan.changed.NoRecord = true
+ 		plan.setManifest(cfg)

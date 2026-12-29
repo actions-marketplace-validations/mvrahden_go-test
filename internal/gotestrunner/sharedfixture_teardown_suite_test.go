@@ -9,6 +9,7 @@ import (
 
 	"github.com/mvrahden/go-test/internal/gotestgen"
 	"github.com/mvrahden/go-test/internal/gotestrunner"
+	"github.com/mvrahden/go-test/internal/testkit"
 	"github.com/mvrahden/go-test/pkg/gotest"
 	"github.com/mvrahden/go-test/tests/sharedfixture/fixtures"
 )
@@ -22,6 +23,7 @@ import (
 //
 // The suite is sequential: it configures the subprocess through the environment,
 // which t.Setenv forbids sharing with parallel tests.
+// Sequential: Setenv.
 type SharedFixtureTeardownTestSuite struct{}
 
 // SuiteConfig: Exclusive because every method builds and force-kills real
@@ -36,6 +38,7 @@ func (s *SharedFixtureTeardownTestSuite) SuiteConfig() gotest.SuiteConfig {
 func slowTeardownFixture() []gotestgen.SharedFixtureInfo {
 	return []gotestgen.SharedFixtureInfo{{
 		Identifier:     "SlowTeardownSharedFixture",
+		HasAfterAll:    true,
 		PkgPath:        "github.com/mvrahden/go-test/tests/sharedfixture/fixtures",
 		PkgName:        "fixtures",
 		QualifiedType:  "fixtures.SlowTeardownSharedFixture",
@@ -49,6 +52,7 @@ func slowTeardownFixture() []gotestgen.SharedFixtureInfo {
 func panicSetupFixtures() []gotestgen.SharedFixtureInfo {
 	return append(slowTeardownFixture(), gotestgen.SharedFixtureInfo{
 		Identifier:     "PanickySetupSharedFixture",
+		HasAfterAll:    true,
 		PkgPath:        "github.com/mvrahden/go-test/tests/sharedfixture/fixtures",
 		PkgName:        "fixtures",
 		QualifiedType:  "fixtures.PanickySetupSharedFixture",
@@ -61,6 +65,7 @@ func panicSetupFixtures() []gotestgen.SharedFixtureInfo {
 func crashTeardownFixture() []gotestgen.SharedFixtureInfo {
 	return []gotestgen.SharedFixtureInfo{{
 		Identifier:     "CrashTeardownSharedFixture",
+		HasAfterAll:    true,
 		PkgPath:        "github.com/mvrahden/go-test/tests/sharedfixture/fixtures",
 		PkgName:        "fixtures",
 		QualifiedType:  "fixtures.CrashTeardownSharedFixture",
@@ -75,6 +80,7 @@ func crashTeardownFixture() []gotestgen.SharedFixtureInfo {
 func budgetedTeardownFixture() []gotestgen.SharedFixtureInfo {
 	return []gotestgen.SharedFixtureInfo{{
 		Identifier:     "BudgetedTeardownSharedFixture",
+		HasAfterAll:    true,
 		PkgPath:        "github.com/mvrahden/go-test/tests/sharedfixture/fixtures",
 		PkgName:        "fixtures",
 		QualifiedType:  "fixtures.BudgetedTeardownSharedFixture",
@@ -91,8 +97,9 @@ func startSlowTeardown(t *gotest.T, delay, budget time.Duration) (proc *gotestru
 	t.Setenv(fixtures.EnvSlowTeardownDelay, delay.String())
 	t.Setenv(fixtures.EnvSlowTeardownMarker, marker)
 
+	// The test's context ends with the test, so a call that never reaches
+	// cancel still releases it.
 	ctx, cancel := context.WithCancel(t.Context())
-	t.T().Cleanup(cancel)
 
 	proc, err := gotestrunner.StartSharedFixtures(ctx, t.TempDir(), slowTeardownFixture(), budget)
 	gotest.NoError(t, err, "starting the shared fixture subprocess")
@@ -102,11 +109,10 @@ func startSlowTeardown(t *gotest.T, delay, budget time.Duration) (proc *gotestru
 
 func (s *SharedFixtureTeardownTestSuite) TestTeardownGetsItsConfiguredBudget(t *gotest.T) {
 	t.When("AfterAll runs longer than the runner's shutdown grace", func(w *gotest.T) {
-		// The pipeline cancels the run context around teardown, which is what
-		// arms exec's WaitDelay. Any grace shorter than the configured budget
-		// silently becomes the budget: a container fixture is given minutes to
-		// stop and gets killed part-way through instead, with the run still
-		// reporting success.
+		// The pipeline cancels the run context around teardown. Any grace
+		// shorter than the configured budget silently becomes the budget: a
+		// container fixture is given minutes to stop and gets killed part-way
+		// through instead, with the run still reporting success.
 		//
 		// 1s: long enough that the regression — a grace of zero — cannot let the
 		// teardown finish, and setup needs ~0.2s of the 10s budget.
@@ -129,6 +135,7 @@ func windowFixtures() []gotestgen.SharedFixtureInfo {
 	return []gotestgen.SharedFixtureInfo{
 		{
 			Identifier:     "AlphaSharedFixture",
+			HasAfterAll:    true,
 			PkgPath:        "github.com/mvrahden/go-test/tests/sharedfixture/fixtures",
 			PkgName:        "fixtures",
 			QualifiedType:  "fixtures.AlphaSharedFixture",
@@ -168,7 +175,7 @@ func (s *SharedFixtureTeardownTestSuite) TestWindowVerbs(t *gotest.T) {
 		})
 
 		w.It("starts it on StartKeys and streams its state", func(it *gotest.T) {
-			gotest.NoError(it, proc.StartKeys([]string{betaKey}, 30*time.Second))
+			gotest.NoError(it, proc.StartKeys(it.Context(), []string{betaKey}, 30*time.Second))
 
 			var betaState struct {
 				Label string
@@ -182,7 +189,7 @@ func (s *SharedFixtureTeardownTestSuite) TestWindowVerbs(t *gotest.T) {
 		})
 
 		w.It("releases early keys on TeardownKeys", func(it *gotest.T) {
-			gotest.NoError(it, proc.TeardownKeys([]string{alphaKey}, 30*time.Second))
+			gotest.NoError(it, proc.TeardownKeys(it.Context(), []string{alphaKey}, 30*time.Second))
 			_, statErr := os.Stat(alphaState.DataPath)
 			gotest.Error(it, statErr, "Alpha's AfterAll must have removed its data file")
 		})
@@ -294,7 +301,7 @@ func (s *SharedFixtureTeardownTestSuite) TestDeclaredBudgetIsATeardownVerdict(t 
 			// DeriveFixtureConfig in the subprocess, the budget on
 			// RunFixtureTeardown, the teardown-failed exit status, and the
 			// runner's report of it.
-			gotest.ErrorContains(it, err, "teardown failed; see AfterAll errors above",
+			gotest.ErrorContains(it, err, "teardown failed",
 				"a declared Timeout must be a verdict on teardown, not just a context it may ignore")
 		})
 	})
@@ -325,10 +332,10 @@ func (s *SharedFixtureTeardownTestSuite) TestTeardownForceKilled(t *gotest.T) {
 func (s *SharedFixtureTeardownTestSuite) TestProcessThatDiedOnItsOwn(t *gotest.T) {
 	t.When("the fixture process is killed outright, as an OOM would", func(w *gotest.T) {
 		proc, marker, _ := startSlowTeardown(w, 0, 30*time.Second)
-		gotest.NoError(w, gotestrunner.ForceKillProcessGroup(gotestrunner.ExportProcessPID(proc)))
+		gotest.NoError(w, gotestrunner.ExportKillTree(proc))
 		select {
 		case <-gotestrunner.ExportProcessDone(proc):
-		case <-time.After(10 * time.Second):
+		case <-time.After(testkit.Scaled(10 * time.Second)):
 			gotest.Fail(w, "the killed fixture process never exited")
 		}
 		err := proc.Teardown()

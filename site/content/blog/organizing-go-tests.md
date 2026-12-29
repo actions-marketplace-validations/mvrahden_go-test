@@ -1,10 +1,13 @@
 ---
-title: "Organizing Go Tests Beyond `func TestX`"
+title: "Organizing Go tests beyond `func TestX`"
 date: 2026-07-06
 description: "Why flat Go test functions, table-driven tests, and subtests each solve part of the organization problem — and what happens when you need all three at once."
+desk: "Guides"
+topic: "Writing tests"
+floor: 2
+short: "When flat functions, tables and subtests stop being enough."
 tags: ["Patterns"]
 keywords: ["go test organization", "table-driven tests", "go subtests", "testify suite alternative", "go test suite"]
-cta_text: "See how a flat test file becomes a gotest suite in minutes."
 aliases: ["/blog/organizing-go-tests.html"]
 ---
 
@@ -12,7 +15,7 @@ A test file with 10 test functions is easy to hold in your head. At 50, you're s
 
 Go's testing package is deliberately simple. No annotations, no test classes, no dependency injection: just functions that start with `Test` and a `*testing.T`. This simplicity is one of Go's genuine strengths. But it creates a gap that every growing project eventually falls into.
 
-This post walks through the progression most Go projects follow as their test suites grow: flat functions, table-driven tests, subtests, and suites. Each solves a real problem. Each leaves something on the table. Understanding that progression makes it easier to see where your own project sits, and what it might need next.
+When the same setup appears in several table tests, decide who owns that state and when to reset it.
 
 ## Flat functions: where everyone starts
 
@@ -206,7 +209,7 @@ Here's the observation that changes the equation: **the suite pattern is an orga
 
 What suites need at runtime is ordinary Go code: `t.Run` calls, `t.Cleanup` calls, struct initialization. Everything the stdlib already provides. The reason frameworks like testify/suite use reflection is to *discover* test methods and *wire up* lifecycle hooks. But discovery and wiring are compile-time activities. They can happen before `go test` runs.
 
-That's the approach [gotest](https://github.com/mvrahden/go-test) takes. You write test suites as plain Go structs with naming conventions. A code generator reads your source, discovers the structure, and generates the lifecycle wiring that you'd write by hand. What runs is standard `go test`. No reflection. No framework orchestration at runtime. (If you want to try this hands-on, [Your First Go Test Suite in 10 Minutes]({{< ref "/blog/zero-to-suite" >}}) is the walkthrough.)
+That's the approach [gotest](https://github.com/mvrahden/go-test) takes. You write test suites as plain Go structs with naming conventions. A code generator reads your source, discovers the structure, and generates the test functions that hand each suite to gotest's runtime, which runs it in a process of its own with `go test`'s output. No reflection finds or calls a test. (If you want to try this hands-on, [Your First Go Test Suite in 10 Minutes]({{< ref "/blog/zero-to-suite" >}}) is the walkthrough.)
 
 ```go {title="gotest approach"}
 type UserServiceTestSuite struct {
@@ -264,16 +267,17 @@ There's a useful consequence of this structure. Because test methods, `When` blo
 {{< terminal title="gotest spec ./..." >}}
 <span class="t-prompt">$</span> <span class="t-cmd">gotest spec ./...</span>
 
-<span class="t-suite">UserService</span> <span class="t-time">(9ms)</span>
+<span class="t-suite">UserService</span> — 3 passed <span class="t-time">(9ms)</span>
   <span class="t-test">CreateUser</span> <span class="t-time">(6ms)</span>
-    <span class="t-when">when the input is valid</span> <span class="t-time">(5ms)</span>
-      <span class="t-pass">✓</span> succeeds without error <span class="t-time">(5ms)</span>
-    <span class="t-when">when the email already exists</span> <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> returns an error <span class="t-time">(<1ms)</span>
+    <span class="t-when">when the input is valid</span>
+      <span class="t-pass">✓</span> succeeds without error
+    <span class="t-when">when the email already exists</span>
+      <span class="t-pass">✓</span> returns an error
   <span class="t-test">DeleteUser</span> <span class="t-time">(3ms)</span>
-    <span class="t-when">when the user exists</span> <span class="t-time">(3ms)</span>
-      <span class="t-pass">✓</span> succeeds without error <span class="t-time">(3ms)</span>
-<span class="t-summary">1 suites, 3 behaviors: <span class="t-pass">3 passed</span></span>
+    <span class="t-when">when the user exists</span>
+      <span class="t-pass">✓</span> succeeds without error
+
+<span class="t-summary">1 suite, 3 behaviors: <span class="t-pass">3 passed</span></span>
 {{< /terminal >}}
 
 This isn't generated documentation; it's a direct rendering of your test structure. If a test is missing, the spec has a gap. If a test fails, the spec shows it. The test *is* the specification.
@@ -289,6 +293,6 @@ Every Go project moves through a progression:
 1. **Subtests.** Add hierarchy, but no lifecycle.
 1. **Suites.** Add lifecycle, grouping, and isolation.
 
-The question at step 4 is how you get suites. Runtime reflection (testify/suite) works and is battle-tested. Compile-time code generation (gotest) gives you the same organizational benefits with type safety, no reflection, and BDD structure, at the cost of a code generation step.
+The question at step 4 is how you get suites. Runtime reflection (testify/suite) works and is battle-tested. Compile-time code generation (gotest) gives you the same organizational benefits with typed method calls and BDD structure, at the cost of a code generation step.
 
 Neither is universally right. But if you've been writing Go tests long enough to feel the limits of flat functions and subtests, it's worth understanding the trade-offs. The test structure you choose is the one you'll read, debug, and maintain for the life of the project.

@@ -1,0 +1,13 @@
+Expect: ^FAIL .*conformance/cli CLIAgentOutput .* / prints on stdout go test's text alone \(
+Clause: when a text run of a passing package ends → prints on stdout go test's text alone
+--- a/cmd/gotest/cli.go
++++ b/cmd/gotest/cli.go
+@@ -262,7 +262,7 @@
+ 		if plan != nil {
+ 			closing.Changed = plan.changed
+ 		}
+-		fmt.Fprintln(os.Stderr, closing)
++		fmt.Fprintln(os.Stdout, closing)
+ 	}
+ 	if phases != "" {
+ 		fmt.Fprintln(os.Stderr, phases)

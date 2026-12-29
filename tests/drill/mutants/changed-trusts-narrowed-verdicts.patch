@@ -1,0 +1,13 @@
+Expect: ^FAIL .*conformance/cli CLIChanged .* / runs again the packages the narrowed run ran, and none it left out \(
+Clause: when --changed follows a --changed run that -run narrowed → runs again the packages the narrowed run ran, and none it left out
+--- a/cmd/gotest/recordstamp.go
++++ b/cmd/gotest/recordstamp.go
+@@ -80,7 +80,7 @@
+ // is the zero value: never held.
+ func judgeVerdict(r *protocol.PackageVerdict, hash string, mode protocol.VerdictMode, inputsNow func(*protocol.ObservedInputs) string) (held bool, why int, detail string) {
+ 	switch {
+-	case r.InputHash == "" || r.InputHash != hash || r.Narrowed:
++	case r.InputHash == "" || r.InputHash != hash:
+ 		return false, againNot, ""
+ 	case !r.Mode.Covers(mode):
+ 		return false, againMode, ""

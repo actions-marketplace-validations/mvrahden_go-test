@@ -1,0 +1,14 @@
+Expect: ^FAIL .*conformance/cli .* / passes each, never naming a suite as one that ran no tests / -test.count=0 \(
+Clause: when a text run gives the binary -test.count=0, -test.run, -test.skip, -test.list or -test.bench after -args → passes each, never naming a suite as one that ran no tests
+--- a/internal/gotestrunner/census.go
++++ b/internal/gotestrunner/census.go
+@@ -541,8 +541,7 @@ func countsZero(goTestArgs, runFlags []string) bool {
+ 	if extractFlag(runFlags, "-count") == "0" {
+ 		return true
+ 	}
+-	at := slices.Index(goTestArgs, "-args")
+-	return at >= 0 && extractFlag(goTestArgs[at+1:], "-test.count") == "0"
++	return false
+ }
+ 
+ // reportsResult reports whether a text run's suite binary printed its final

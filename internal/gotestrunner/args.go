@@ -7,70 +7,53 @@ import (
 	"strings"
 )
 
-// buildOnlyFlags are flags consumed exclusively by `go test -c` (compilation).
-// Boolean flags have empty string value; value flags list their name only.
-var buildOnlyFlags = map[string]bool{
-	"-race":     true,
-	"-msan":     true,
-	"-asan":     true,
-	"-cover":    true,
-	"-a":        true,
-	"-c":        true,
-	"-trimpath": true,
-	"-work":     true,
+// buildFlags are the go build flags a run hands to its compile; the
+// value reports whether the flag takes one. A conventions suite holds the
+// list to `go help build` of the toolchain in use. -buildvcs takes its
+// value only as -buildvcs=false, so a bare one must not swallow the next
+// word.
+var buildFlags = map[string]bool{
+	"-a": false, "-asan": false, "-asmflags": true, "-buildmode": true, "-buildvcs": false,
+	"-compiler": true, "-cover": false, "-covermode": true, "-coverpkg": true, "-gccgoflags": true,
+	"-gcflags": true, "-installsuffix": true, "-ldflags": true, "-linkshared": false, "-mod": true,
+	"-modcacherw": false, "-modfile": true, "-msan": false, "-n": false, "-overlay": true, "-p": true,
+	"-pgo": true, "-pkgdir": true, "-race": false, "-tags": true, "-toolexec": true, "-trimpath": false,
+	"-work": false, "-x": false,
 }
 
-var buildSpecialValueFlags = map[string]bool{
-	"-o":    true,
-	"-exec": true,
+// goTestBuildFlags are go test's own flags that act before the test
+// binary runs; go build does not have them.
+var goTestBuildFlags = map[string]bool{"-c": false, "-exec": true, "-o": true, "-vet": true}
+
+// buildFlagsNotTaken are the go build flags a run does not take, and why.
+// The conventions suite reads it from this file.
+var buildFlagsNotTaken = map[string]string{ //nolint:unused // read as source by tests/conventions
+	"-C":    "it must come first on the go command line and changes its directory: run gotest from that directory",
+	"-json": "under go test -json is the test event stream, which gotest writes itself",
+	"-v":    "under go test -v belongs to the test binary",
 }
 
-var buildValueFlags = map[string]bool{
-	"-covermode": true,
-	"-coverpkg":  true,
-	"-tags":      true,
-	"-ldflags":   true,
-	"-gcflags":   true,
-	"-asmflags":  true,
-	"-mod":       true,
-	"-modfile":   true,
-	"-p":         true,
-	"-toolexec":  true,
-	"-pkgdir":    true,
-}
+type goFlagSide int
 
-// runOnlyFlags are flags consumed exclusively by the test binary at runtime.
-var runOnlyFlags = map[string]bool{
-	"-v":        true,
-	"-failfast": true,
-	"-short":    true,
-	"-benchmem": true,
-	"-fullpath": true,
-}
+const (
+	notGoFlag goFlagSide = iota
+	buildSide            // read by the compile
+	runSide              // read by the test binary
+)
 
-var runValueFlags = map[string]bool{
-	"-count":            true,
-	"-timeout":          true,
-	"-run":              true,
-	"-parallel":         true,
-	"-shuffle":          true,
-	"-bench":            true,
-	"-benchtime":        true,
-	"-coverprofile":     true,
-	"-cpuprofile":       true,
-	"-memprofile":       true,
-	"-blockprofile":     true,
-	"-mutexprofile":     true,
-	"-trace":            true,
-	"-outputdir":        true,
-	"-list":             true,
-	"-fuzz":             true,
-	"-fuzztime":         true,
-	"-fuzzminimizetime": true,
-	"-cpu":              true,
-	"-blockprofilerate": true,
-	"-memprofilerate":   true,
-	"-mutexprofilerate": true,
+// classifyGoFlag reports which side of a run reads the go test flag name
+// and whether it takes a value.
+func classifyGoFlag(name string) (side goFlagSide, takesValue bool) {
+	if v, ok := buildFlags[name]; ok {
+		return buildSide, v
+	}
+	if v, ok := goTestBuildFlags[name]; ok {
+		return buildSide, v
+	}
+	if v, ok := runFlags()[name]; ok {
+		return runSide, v
+	}
+	return notGoFlag, false
 }
 
 // ClassifiedArgs holds the result of splitting go test arguments.
@@ -81,25 +64,26 @@ type ClassifiedArgs struct {
 }
 
 // ClassifyGoTestArgs splits go test arguments into build flags, run flags,
-// and package patterns. Flags after -args are treated as pass-through and
-// appended to RunFlags.
+// and package patterns. Flags neither gotest nor go test knows belong to the
+// test binary, as under go test: they follow the known run flags behind an
+// "-args" marker, and whatever the caller wrote after its own "-args" comes
+// last, verbatim.
 func ClassifyGoTestArgs(args []string) ClassifiedArgs {
 	var result ClassifiedArgs
 	needsCoverBuild := false
+	var binaryFlags, explicitArgs []string
 
 	i := 0
 	for i < len(args) {
 		arg := args[i]
 
 		if arg == "-args" {
-			result.RunFlags = append(result.RunFlags, args[i:]...)
+			explicitArgs = args[i+1:]
 			break
 		}
 
 		if !strings.HasPrefix(arg, "-") {
-			if LooksLikePackagePattern(arg) {
-				result.PkgPatterns = append(result.PkgPatterns, arg)
-			}
+			result.PkgPatterns = append(result.PkgPatterns, arg)
 			i++
 			continue
 		}
@@ -113,82 +97,55 @@ func ClassifyGoTestArgs(args []string) ClassifiedArgs {
 			continue
 		}
 
-		if buildOnlyFlags[name] || buildOnlyFlags[arg] {
-			result.BuildFlags = append(result.BuildFlags, arg)
+		side, takesValue := classifyGoFlag(name)
+		if side == notGoFlag {
+			// A flag nobody here declares is the test binary's. As go test
+			// assumes, a non-flag after it is taken as its value.
+			binaryFlags = append(binaryFlags, arg)
 			i++
-			continue
-		}
-
-		if buildValueFlags[name] || buildSpecialValueFlags[name] {
-			switch {
-			case hasEquals:
-				result.BuildFlags = append(result.BuildFlags, arg)
-				i++
-			case i+1 < len(args):
-				result.BuildFlags = append(result.BuildFlags, arg, args[i+1])
-				i += 2
-			default:
-				result.BuildFlags = append(result.BuildFlags, arg)
+			if !hasEquals && i < len(args) && !strings.HasPrefix(args[i], "-") {
+				binaryFlags = append(binaryFlags, args[i])
 				i++
 			}
 			continue
 		}
 
-		if runOnlyFlags[name] || runOnlyFlags[arg] {
-			result.RunFlags = append(result.RunFlags, arg)
-			i++
+		dst := &result.BuildFlags
+		if side == runSide {
+			dst = &result.RunFlags
+			needsCoverBuild = needsCoverBuild || name == "-coverprofile"
+		}
+		if takesValue && !hasEquals && i+1 < len(args) {
+			*dst = append(*dst, arg, args[i+1])
+			i += 2
 			continue
 		}
-
-		if runValueFlags[name] {
-			if name == "-coverprofile" {
-				needsCoverBuild = true
-			}
-			switch {
-			case hasEquals:
-				result.RunFlags = append(result.RunFlags, arg)
-				i++
-			case i+1 < len(args):
-				result.RunFlags = append(result.RunFlags, arg, args[i+1])
-				i += 2
-			default:
-				result.RunFlags = append(result.RunFlags, arg)
-				i++
-			}
-			continue
-		}
-
-		// Unrecognized flag: pass to build (conservative — unknown flags
-		// are more likely build-related custom tooling than test binary flags).
-		result.BuildFlags = append(result.BuildFlags, arg)
+		*dst = append(*dst, arg)
 		i++
 	}
 
-	if needsCoverBuild {
-		hasCover := false
-		for _, f := range result.BuildFlags {
-			if f == "-cover" {
-				hasCover = true
-				break
-			}
-		}
-		if !hasCover {
-			result.BuildFlags = append(result.BuildFlags, "-cover")
-		}
+	if len(binaryFlags) > 0 || explicitArgs != nil {
+		result.RunFlags = append(result.RunFlags, "-args")
+		result.RunFlags = append(result.RunFlags, binaryFlags...)
+		result.RunFlags = append(result.RunFlags, explicitArgs...)
+	}
+
+	if needsCoverBuild && !slices.Contains(result.BuildFlags, "-cover") {
+		result.BuildFlags = append(result.BuildFlags, "-cover")
 	}
 
 	return result
 }
 
 // TranslateToTestBinaryFlags converts go test run flags to test binary flags
-// by adding the -test. prefix. Flags after -args are left untouched.
+// by adding the -test. prefix. The "-args" marker is consumed, as go test
+// consumes it, and what follows it is passed verbatim.
 func TranslateToTestBinaryFlags(flags []string) []string {
 	out := make([]string, 0, len(flags))
 	passthrough := false
 	for _, f := range flags {
-		if f == "-args" {
+		if f == "-args" && !passthrough {
 			passthrough = true
-			out = append(out, f)
 			continue
 		}
 		if passthrough || !strings.HasPrefix(f, "-") {
@@ -206,20 +163,25 @@ func TranslateToTestBinaryFlags(flags []string) []string {
 	return out
 }
 
-// extractFlag returns the value of a named flag from flags, stopping at -args.
-func extractFlag(flags []string, name string) string {
-	for i, f := range flags {
+// extractFlag returns the value of the last of the named flags in flags,
+// stopping at -args: the flag package keeps the last occurrence.
+func extractFlag(flags []string, names ...string) string {
+	val := ""
+	for i := 0; i < len(flags); i++ {
+		f := flags[i]
 		if f == "-args" {
-			return ""
+			break
 		}
-		if v, ok := strings.CutPrefix(f, name+"="); ok {
-			return v
-		}
-		if f == name && i+1 < len(flags) {
-			return flags[i+1]
+		for _, name := range names {
+			if v, ok := strings.CutPrefix(f, name+"="); ok {
+				val = v
+			} else if f == name && i+1 < len(flags) {
+				i++
+				val = flags[i]
+			}
 		}
 	}
-	return ""
+	return val
 }
 
 // stripFlag removes a named flag and its value from flags, stopping at -args.
@@ -246,6 +208,9 @@ func stripFlag(flags []string, name string) []string {
 // ExtractRunFilter returns the value of -run from run flags, if present.
 func ExtractRunFilter(runFlags []string) string { return extractFlag(runFlags, "-run") }
 
+// ExtractSkipFilter returns the value of -skip from run flags, if present.
+func ExtractSkipFilter(runFlags []string) string { return extractFlag(runFlags, "-skip") }
+
 // StripRunFilter removes -run and its value from run flags.
 func StripRunFilter(runFlags []string) []string { return stripFlag(runFlags, "-run") }
 
@@ -261,9 +226,15 @@ func ExtractCoverProfile(runFlags []string) string { return extractFlag(runFlags
 // StripCoverProfile removes -coverprofile and its value from run flags.
 func StripCoverProfile(runFlags []string) []string { return stripFlag(runFlags, "-coverprofile") }
 
-// StripCoverBuildFlags removes coverage-related build flags (-cover,
-// -covermode, -coverpkg) that break packages.Load when passed as BuildFlags.
-func StripCoverBuildFlags(flags []string) []string {
+// StripNonLoadFlags removes the build flags only `go test -c` understands
+// (-cover, -covermode, -coverpkg, -vet), which packages.Load rejects when
+// passed as BuildFlags, and -exec, which belongs to the suite command line.
+func StripNonLoadFlags(flags []string) []string {
+	_, flags = ExtractExecPrefix(flags)
+	return stripCompileOnlyFlags(flags)
+}
+
+func stripCompileOnlyFlags(flags []string) []string {
 	var out []string
 	for i := 0; i < len(flags); i++ {
 		f := flags[i]
@@ -271,7 +242,7 @@ func StripCoverBuildFlags(flags []string) []string {
 		if name == "-cover" {
 			continue
 		}
-		if name == "-covermode" || name == "-coverpkg" {
+		if name == "-covermode" || name == "-coverpkg" || name == "-vet" {
 			if !hasEquals && i+1 < len(flags) {
 				i++
 			}
@@ -282,40 +253,12 @@ func StripCoverBuildFlags(flags []string) []string {
 	return out
 }
 
-// InjectChecklinkname ensures -ldflags includes -checklinkname=0 so that
-// linkname references in generated overlay code can link correctly
-// (required for Go 1.23+ which restricts linkname to stdlib symbols).
-func InjectChecklinkname(buildFlags []string) []string {
-	const ldflag = "-checklinkname=0"
-	buildFlags = slices.Clone(buildFlags)
-	for i, f := range buildFlags {
-		if strings.HasPrefix(f, "-ldflags=") {
-			buildFlags[i] = f + " " + ldflag
-			return buildFlags
-		}
-		if f == "-ldflags" && i+1 < len(buildFlags) {
-			buildFlags[i+1] = buildFlags[i+1] + " " + ldflag
-			return buildFlags
-		}
-	}
-	return append(buildFlags, "-ldflags="+ldflag)
-}
-
 // IsGoTestFlag reports whether name (the flag name without any =value suffix)
 // is a recognized go test flag. It returns whether the flag takes a value
 // argument and whether it is known at all.
 func IsGoTestFlag(name string) (isValue bool, known bool) {
-	if buildOnlyFlags[name] {
-		return false, true
-	}
-	if buildValueFlags[name] || buildSpecialValueFlags[name] {
-		return true, true
-	}
-	if runOnlyFlags[name] {
-		return false, true
-	}
-	if runValueFlags[name] {
-		return true, true
+	if side, takesValue := classifyGoFlag(name); side != notGoFlag {
+		return takesValue, true
 	}
 	if name == "-json" || name == "-args" {
 		return false, true
@@ -323,8 +266,8 @@ func IsGoTestFlag(name string) (isValue bool, known bool) {
 	return false, false
 }
 
-// InjectDefaultTimeout adds -timeout=10m to runFlags if the user did not
-// supply one. This matches `go test` behavior — compiled test binaries have
+// InjectDefaultTimeout adds -timeout=10m to runFlags, ahead of -args, if the
+// user did not supply one. This matches `go test` behavior — compiled test binaries have
 // no timeout by default, which can cause indefinite hangs.
 func InjectDefaultTimeout(runFlags []string) []string {
 	for _, f := range runFlags {
@@ -335,13 +278,43 @@ func InjectDefaultTimeout(runFlags []string) []string {
 			return runFlags
 		}
 	}
-	return append(runFlags, "-timeout=10m")
+	return insertBeforeArgs(runFlags, "-timeout=10m")
 }
 
+// insertBeforeArgs adds flag to runFlags ahead of the -args marker, so it is
+// a run flag the binary's testing package reads and not a pass-through word.
+func insertBeforeArgs(runFlags []string, flag string) []string {
+	if i := slices.Index(runFlags, "-args"); i >= 0 {
+		return slices.Insert(slices.Clone(runFlags), i, flag)
+	}
+	return append(slices.Clone(runFlags), flag)
+}
+
+// InsertBeforeArgs adds a go test flag to args ahead of the -args marker, so
+// it is read as a flag and never as one of the test binary's own words.
+func InsertBeforeArgs(args []string, flag string) []string { return insertBeforeArgs(args, flag) }
+
+// HasVerboseFlag reports whether flags ask for verbose output, as go test
+// reads them: the last -v before -args wins, and a value that is no boolean
+// (test2json) is verbose.
 func HasVerboseFlag(flags []string) bool {
-	return slices.ContainsFunc(flags, func(f string) bool {
-		return f == "-v" || f == "-v=true"
-	})
+	verbose := false
+	for _, f := range flags {
+		if f == "-args" {
+			break
+		}
+		name, value, hasValue := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(f, "-"), "-"), "=")
+		if name != "v" && name != "test.v" {
+			continue
+		}
+		if !hasValue {
+			verbose = true
+			continue
+		}
+		b, err := strconv.ParseBool(value)
+		verbose = b || err != nil
+	}
+	return verbose
 }
 
 // ExtractParallelValue returns the integer value of -parallel from run flags.
@@ -351,8 +324,18 @@ func ExtractParallelValue(runFlags []string) int {
 	return v
 }
 
-// InjectParallel appends -parallel=n to runFlags if not already present
-// before the -args boundary.
+// ExtractCountValue returns how many times -count asks each benchmark or
+// test to run: its value when given and parseable, otherwise 1. Stops
+// scanning at -args.
+func ExtractCountValue(flags []string) int {
+	if v, err := strconv.Atoi(extractFlag(flags, "-count", "-test.count")); err == nil && v > 0 {
+		return v
+	}
+	return 1
+}
+
+// InjectParallel adds -parallel=n to runFlags, ahead of -args, if not
+// already present before the -args boundary.
 func InjectParallel(runFlags []string, n int) []string {
 	for _, f := range runFlags {
 		if f == "-args" {
@@ -362,9 +345,72 @@ func InjectParallel(runFlags []string, n int) []string {
 			return runFlags
 		}
 	}
-	return append(runFlags, fmt.Sprintf("-parallel=%d", n))
+	return insertBeforeArgs(runFlags, fmt.Sprintf("-parallel=%d", n))
 }
 
-func LooksLikePackagePattern(s string) bool {
-	return strings.HasPrefix(s, ".") || strings.HasPrefix(s, "/") || strings.Contains(s, "/") || strings.Contains(s, "\\")
+// PatternIndices returns the indices of the package patterns in args, read
+// as go test reads them: every positional argument that is not a flag's
+// value, up to -args. own, if set, names the flags other than go test's
+// that args may carry, reporting whether each takes a value; a flag neither
+// knows takes the non-flag after it as its value, as go test assumes.
+func PatternIndices(args []string, own func(name string) (isValue, known bool)) []int {
+	var idx []int
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-args" || arg == "--args":
+			return idx
+		case arg == "--":
+			continue
+		case !strings.HasPrefix(arg, "-"):
+			idx = append(idx, i)
+			continue
+		}
+		name, _, hasEquals := strings.Cut(arg, "=")
+		if hasEquals {
+			continue
+		}
+		isValue, known := false, false
+		if own != nil {
+			isValue, known = own(name)
+		}
+		if !known {
+			isValue, known = IsGoTestFlag("-" + strings.TrimLeft(name, "-"))
+		}
+		if !known {
+			isValue = i+1 < len(args) && !strings.HasPrefix(args[i+1], "-")
+		}
+		if isValue {
+			i++
+		}
+	}
+	return idx
+}
+
+// ExtractProcessCap reads go test's -p from the build flags: the number of
+// programs it would run at once, which caps gotest's suite processes and its
+// compile parallelism alike. 0 means the flag is absent or not a number.
+func ExtractProcessCap(buildFlags []string) int {
+	n, _ := strconv.Atoi(extractFlag(buildFlags, "-p"))
+	return max(0, n)
+}
+
+// ExtractExecPrefix lifts go test's -exec out of the build flags: the command
+// line, split on whitespace as go test splits it, that every suite binary
+// runs under. rest is buildFlags without it.
+func ExtractExecPrefix(buildFlags []string) (prefix, rest []string) {
+	for i := 0; i < len(buildFlags); i++ {
+		f := buildFlags[i]
+		if v, ok := strings.CutPrefix(f, "-exec="); ok {
+			prefix = strings.Fields(v)
+			continue
+		}
+		if f == "-exec" && i+1 < len(buildFlags) {
+			prefix = strings.Fields(buildFlags[i+1])
+			i++
+			continue
+		}
+		rest = append(rest, f)
+	}
+	return prefix, rest
 }

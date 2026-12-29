@@ -1,0 +1,17 @@
+Expect: timeoutscalefast: verdicts differ from the golden list
+Judge: ./tests/canary CanaryBudgetsTestSuite/TestBudgetsScaledForASlowMachine
+Clause: when GOTEST_TIMEOUT_SCALE is not a number above zero → fails every suite before its fixtures, naming the value
+--- a/pkg/gotestruntime/harness.go
++++ b/pkg/gotestruntime/harness.go
+@@ -76,10 +76,7 @@
+ 		openSuites.Add(-1)
+ 		stopWatch()
+ 	})
+-	if _, err := timeoutScale(); err != nil {
+-		reportAt(tb, "", err.Error()) // tb.Fatal would locate it in this file
+-		tb.FailNow()
+-	}
++	_, _ = timeoutScale()
+ 	if s.Fixtures != nil {
+ 		s.Fixtures(tb)
+ 	}

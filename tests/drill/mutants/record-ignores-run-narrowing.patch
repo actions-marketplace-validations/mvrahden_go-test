@@ -1,0 +1,20 @@
+Expect: ^FAIL .*conformance/cli CLIChanged .* / its record lists the package with its verdict, its InputHash and its time, marked narrowed \(
+Clause: when a -run narrowed run of a package ends → its record lists the package with its verdict, its InputHash and its time, marked narrowed
+Expect: ^FAIL .*conformance/cli CLIRecordTrust .* / each such run's record marks the package's verdict as of a part / -count=0 \(
+Clause: when --changed follows a passing run of a package with a failing test given -count=0, or -test.run, -test.count=0 or -h after -args → each such run's record marks the package's verdict as of a part
+Expect: ^FAIL .*conformance/cli CLIRecordTrust .* / --changed after the -count=0 run runs the package again and exits 1 \(
+Clause: when --changed follows a passing run of a package with a failing test given -count=0, or -test.run, -test.count=0 or -h after -args → --changed after the -count=0 run runs the package again and exits 1
+--- a/cmd/gotest/changed.go
++++ b/cmd/gotest/changed.go
+@@ -282,6 +282,11 @@
+ 		mode = opts.plan.mode
+ 	}
+ 	stampRecord(&rec, mode, opts.narrowed, result.Unattributed)
++	if gotestrunner.SelectsTests(manifest.Args) {
++		for i := range rec.Packages {
++			rec.Packages[i].Narrowed = false
++		}
++	}
+ 	merge := opts.plan != nil && opts.plan.merge
+ 	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals...)
+ 	defer stop()

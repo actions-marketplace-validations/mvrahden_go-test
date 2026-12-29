@@ -1,21 +1,24 @@
 ---
-title: "Your First Go Test Suite in 10 Minutes: A gotest Tutorial"
+title: "Your first Go suite, from setup to a behavior report"
 date: 2026-07-12
-description: "Go test suite tutorial: from go install to a running gotest suite with lifecycle hooks, BDD structure, and readable spec output — in 10 minutes."
+description: "Go test suite tutorial: from an empty module to a running gotest suite with lifecycle hooks, BDD structure, and readable spec output — in 10 minutes."
+desk: "Guides"
+topic: "Writing tests"
+floor: 1
+short: "A counter, a suite for it, and a report you can read. Ten minutes."
 tags: ["Tutorial"]
 keywords: ["go test suite tutorial", "gotest getting started", "go testing framework", "go bdd tutorial"]
-cta_text: "Scaffold your first suite today."
 howto:
   name: "Write your first gotest suite"
   steps:
-    - name: "Install gotest"
-      text: "Install the gotest binary with go install and verify it with gotest version."
     - name: "Set up a project"
       text: "Create a small Go module with a counter package to test."
+    - name: "Install gotest"
+      text: "Add gotest to the module as a Go tool with go get -tool and verify it with go tool gotest version."
     - name: "Write the suite"
       text: "Declare a struct whose name ends in TestSuite, add a BeforeEach hook, and write Test methods that use gotest's generic assertions."
     - name: "Run the suite"
-      text: "Run gotest ./... — it generates bridge code via Go's -overlay flag and executes standard go test."
+      text: "Run go tool gotest ./... to compile the generated test functions and execute each suite separately."
     - name: "Add BDD structure"
       text: "Group setup and assertions with t.When() and t.It() so the tests read like a specification."
     - name: "Render the spec output"
@@ -26,23 +29,9 @@ howto:
       text: "Run gotest watch ./... to re-run affected packages automatically on every save."
 ---
 
-Plain `go test` carries you a long way — until you need setup that runs before every test, related cases grouped under a shared context, and output you can actually read. At that point most of us start hand-rolling lifecycle helpers and squinting at walls of `--- PASS` lines. In the next 10 minutes you'll go from `go install` to a structured test suite with lifecycle hooks, BDD-style grouping, and spec output — all running on standard `go test`.
+Build a counter and give each test a fresh instance. Then run the suite and read its behavior report.
 
-No prior gotest knowledge required. You need Go 1.25+ and a terminal.
-
-## Install gotest
-
-gotest is a single binary. Install it with `go install`:
-
-```sh
-go install github.com/mvrahden/go-test/cmd/gotest@latest
-```
-
-Verify the installation:
-
-```sh
-gotest version
-```
+No prior gotest knowledge required. You need Go 1.26+ and a terminal.
 
 ## Set up a project
 
@@ -71,15 +60,27 @@ func (c *Counter) Reset()       { c.value = 0 }
 
 Nothing special so far. Now let's test it.
 
+## Install gotest
+
+gotest is a Go tool. Add it to the module with the tool directive, which pins the CLI and the `gotest` library to the same release:
+
+```sh
+go get -tool github.com/mvrahden/go-test/cmd/gotest@latest
+```
+
+Verify the installation:
+
+```sh
+go tool gotest version
+```
+
+The rest of this post writes `gotest` for brevity; run every command as `go tool gotest`.
+
 ## Write a test suite
 
 A gotest suite is a Go struct whose name ends in `TestSuite`. Test methods are pointer-receiver methods whose names start with `Test`. That is the entire API — naming conventions.
 
-Add the gotest library to your module and create a test file:
-
-```sh
-go get github.com/mvrahden/go-test/pkg/gotest
-```
+Create a test file:
 
 ```go {title="counter_test.go"}
 package counter
@@ -124,13 +125,13 @@ A few things to notice:
 
 ## Run the suite
 
-Use the `gotest` command instead of `go test`:
+Run the counter suite with the gotest runner.
 
 ```sh
 gotest ./...
 ```
 
-Behind the scenes, gotest reads your source files with `go/parser`, generates bridge functions that connect your suite to `go test`, injects them via Go's `-overlay` flag, and runs `go test`. The generated code never touches your source tree. What runs is standard `go test`, what you see is standard `go test` output.
+gotest reads your Go source, generates test functions in a build overlay and compiles with `go test -c`. The gotest runner starts a separate process for each suite. Keep `go test` in your workflow for ordinary test functions.
 
 You should see all three tests pass:
 
@@ -232,20 +233,24 @@ gotest spec ./...
 Output:
 
 {{< spec title="gotest spec ./..." >}}
-Counter <span class="t-time">(<1ms)</span>
+=== . — 5 passed ===
+
+Counter — 5 passed <span class="t-time">(<1ms)</span>
   Inc <span class="t-time">(<1ms)</span>
-    incrementing once <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> has value 1 <span class="t-time">(<1ms)</span>
-    incrementing twice more <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> has value 3 <span class="t-time">(<1ms)</span>
+    when incrementing once
+      <span class="t-pass">✓</span> has value 1
+    when incrementing twice more
+      <span class="t-pass">✓</span> has value 3
   Dec <span class="t-time">(<1ms)</span>
-    decrementing from 2 <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> has value 1 <span class="t-time">(<1ms)</span>
-    decrementing past zero <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> goes negative <span class="t-time">(<1ms)</span>
+    when decrementing from 2
+      <span class="t-pass">✓</span> has value 1
+    when decrementing past zero
+      <span class="t-pass">✓</span> goes negative
   Reset <span class="t-time">(<1ms)</span>
-    resetting after increments <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> returns to zero <span class="t-time">(<1ms)</span>
+    when resetting after increments
+      <span class="t-pass">✓</span> returns to zero
+
+1 suite, 5 behaviors: 5 passed
 {{< /spec >}}
 
 This is generated from the test names and `When`/`It` labels. The suite name is stripped of its `TestSuite` suffix, method names lose their `Test` prefix, and the hierarchy is indented. The result is a behavioral specification that non-developers can read.
@@ -289,27 +294,30 @@ func (s *BoundaryTestSuite) TestResetIdempotent(t *gotest.T) {
 Run `gotest spec ./...` again and both suites appear in the output:
 
 {{< spec title="gotest spec ./..." >}}
-Boundary <span class="t-time">(<1ms)</span>
-  NewCounter <span class="t-time">(<1ms)</span>
-    <span class="t-pass">✓</span> starts at zero <span class="t-time">(<1ms)</span>
-  ResetIdempotent <span class="t-time">(<1ms)</span>
-    resetting a counter that is already zero <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> stays at zero <span class="t-time">(<1ms)</span>
+=== . — 7 passed ===
 
-Counter <span class="t-time">(<1ms)</span>
+Boundary — 2 passed <span class="t-time">(<1ms)</span>
+  NewCounter <span class="t-time">(<1ms)</span>
+    <span class="t-pass">✓</span> starts at zero
+  ResetIdempotent <span class="t-time">(<1ms)</span>
+    when resetting a counter that is already zero
+      <span class="t-pass">✓</span> stays at zero
+Counter — 5 passed <span class="t-time">(<1ms)</span>
   Inc <span class="t-time">(<1ms)</span>
-    incrementing once <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> has value 1 <span class="t-time">(<1ms)</span>
-    incrementing twice more <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> has value 3 <span class="t-time">(<1ms)</span>
+    when incrementing once
+      <span class="t-pass">✓</span> has value 1
+    when incrementing twice more
+      <span class="t-pass">✓</span> has value 3
   Dec <span class="t-time">(<1ms)</span>
-    decrementing from 2 <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> has value 1 <span class="t-time">(<1ms)</span>
-    decrementing past zero <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> goes negative <span class="t-time">(<1ms)</span>
+    when decrementing from 2
+      <span class="t-pass">✓</span> has value 1
+    when decrementing past zero
+      <span class="t-pass">✓</span> goes negative
   Reset <span class="t-time">(<1ms)</span>
-    resetting after increments <span class="t-time">(<1ms)</span>
-      <span class="t-pass">✓</span> returns to zero <span class="t-time">(<1ms)</span>
+    when resetting after increments
+      <span class="t-pass">✓</span> returns to zero
+
+2 suites, 7 behaviors: 7 passed
 {{< /spec >}}
 
 Both suites ran in separate processes, concurrently. Neither can affect the other, even if one panics or leaks goroutines.
@@ -334,7 +342,7 @@ func (s *CounterTestSuite) X_TestReset(t *gotest.T) {
 }
 ```
 
-Both prefixes work on suites too: `F_CounterTestSuite` runs only that suite.
+Both prefixes work on suites too: `F_CounterTestSuite` runs only that suite. Focus is run-wide: while any `F_` is present, every unfocused suite in every package of the run is skipped.
 
 ## Use watch mode
 
@@ -344,7 +352,7 @@ For a tight feedback loop during development, use `gotest watch`:
 gotest watch ./...
 ```
 
-Every time you save a file, gotest re-runs only the affected packages. Combine with `F_` focus to iterate on a single test in under a second.
+Every time you save a file, gotest re-runs only the affected packages. Combine with `F_` focus to rerun a single test.
 
 ## What to explore next
 

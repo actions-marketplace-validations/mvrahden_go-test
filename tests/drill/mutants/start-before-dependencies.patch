@@ -1,0 +1,14 @@
+Expect: dagrelease: a fixture started before its dependency was up
+Judge: ./tests/canary CanaryDagTestSuite/TestSharedFixturesStartAndReleaseInDependencyOrder
+Clause: when a shared fixture started for the exclusive tail depends on a shared fixture only the tail needs → both come up, the dependency first, and the suite reading them passes
+--- a/pkg/gotestruntime/sharedprogram.go
++++ b/pkg/gotestruntime/sharedprogram.go
+@@ -413,7 +413,7 @@
+ 		r.cfg[i] = WithFixtureDefaults(cfg)
+ 	}
+ 	for _, d := range r.dependencies[i] {
+-		<-r.done[d]
++		_ = r.done[d]
+ 	}
+ 	for _, d := range r.dependencies[i] {
+ 		if r.errs[d] != nil {
